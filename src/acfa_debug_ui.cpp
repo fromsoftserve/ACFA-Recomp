@@ -35,6 +35,9 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "5: Shadow Maps",
     "6: Scene Color",
     "7: Raw Depth",
+    "8: Raw Bitmask GTAO",
+    "9: Blurred Bitmask GTAO",
+    "10: GTAO Split Wipe",
 };
 
 constexpr std::array<const char*, 3> kDepthZModeNames = {
@@ -102,6 +105,9 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     if (ImGui::Combo("Debug View", &debug_view, kDebugViewNames.data(),
                      static_cast<int>(kDebugViewNames.size()))) {
       bridge->debug_view.store(static_cast<uint32_t>(debug_view), std::memory_order_relaxed);
+      if (debug_view == 10 && bridge->split_pos.load(std::memory_order_relaxed) >= 0.99f) {
+        bridge->split_pos.store(0.5f, std::memory_order_relaxed);
+      }
     }
     ImGui::SameLine();
     ImGui::TextDisabled("(F8 to cycle)");
@@ -110,6 +116,61 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     float split_pos = bridge->split_pos.load(std::memory_order_relaxed);
     if (ImGui::SliderFloat("Split Wipe", &split_pos, 0.0f, 1.0f, "%.2f")) {
       bridge->split_pos.store(split_pos, std::memory_order_relaxed);
+    }
+
+    ImGui::Separator();
+
+    // Bitmask GTAO (Effect #1)
+    if (ImGui::CollapsingHeader("Bitmask GTAO (Effect #1)", ImGuiTreeNodeFlags_DefaultOpen)) {
+      bool gtao_enabled = bridge->gtao_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Enable Bitmask GTAO", &gtao_enabled)) {
+        bridge->gtao_enabled.store(gtao_enabled ? 1u : 0u, std::memory_order_relaxed);
+      }
+      float gtao_strength = bridge->gtao_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Strength", &gtao_strength, 0.0f, 2.0f, "%.2f")) {
+        bridge->gtao_strength.store(gtao_strength, std::memory_order_relaxed);
+      }
+      float gtao_power = bridge->gtao_power.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Power", &gtao_power, 0.5f, 3.0f, "%.2f")) {
+        bridge->gtao_power.store(gtao_power, std::memory_order_relaxed);
+      }
+      float gtao_radius = bridge->gtao_radius.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Radius (m)", &gtao_radius, 0.3f, 8.0f, "%.2f")) {
+        bridge->gtao_radius.store(gtao_radius, std::memory_order_relaxed);
+      }
+      float gtao_distance_scale = bridge->gtao_distance_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Dist Scale", &gtao_distance_scale, 0.0f, 0.10f, "%.3f")) {
+        bridge->gtao_distance_scale.store(gtao_distance_scale, std::memory_order_relaxed);
+      }
+      float gtao_thickness = bridge->gtao_thickness.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Thickness", &gtao_thickness, 0.1f, 1.0f, "%.2f")) {
+        bridge->gtao_thickness.store(gtao_thickness, std::memory_order_relaxed);
+      }
+      float gtao_multi_bounce = bridge->gtao_multi_bounce.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Multi-Bounce", &gtao_multi_bounce, 0.0f, 1.0f, "%.2f")) {
+        bridge->gtao_multi_bounce.store(gtao_multi_bounce, std::memory_order_relaxed);
+      }
+      float gtao_emissive_protect = bridge->gtao_emissive_protect.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Emissive Protect", &gtao_emissive_protect, 0.05f, 2.0f, "%.2f")) {
+        bridge->gtao_emissive_protect.store(gtao_emissive_protect, std::memory_order_relaxed);
+      }
+      int gtao_slices = static_cast<int>(bridge->gtao_slices.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Slices", &gtao_slices, 1, 3)) {
+        bridge->gtao_slices.store(static_cast<uint32_t>(gtao_slices), std::memory_order_relaxed);
+      }
+      int gtao_steps = static_cast<int>(bridge->gtao_steps.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Steps", &gtao_steps, 4, 8)) {
+        bridge->gtao_steps.store(static_cast<uint32_t>(gtao_steps), std::memory_order_relaxed);
+      }
+      const bool gtao_applied = bridge->gtao_applied_this_frame.load(std::memory_order_relaxed) != 0;
+      const uint32_t gtao_w = bridge->gtao_width.load(std::memory_order_relaxed);
+      const uint32_t gtao_h = bridge->gtao_height.load(std::memory_order_relaxed);
+      if (gtao_applied) {
+        ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "GTAO: Applied (%ux%u)", gtao_w,
+                           gtao_h);
+      } else {
+        ImGui::TextDisabled("GTAO: Idle");
+      }
     }
 
     ImGui::Separator();
