@@ -1,0 +1,32 @@
+# Armored Core: For Answer (ReXGlue PC Port) — User Configuration Template
+#
+# All settings below are commented out by default so the built-in kTitle
+# defaults in src/main.cpp remain active. Uncomment any key to override it.
+
+# [gpu]
+# # Graphics backend driver: "any", "d3d12", or "vulkan"
+# driver = "any"
+# # Enable vertical sync
+# vsync = true
+# # Frame rate limit (0.0 = unlimited)
+# frame_limit = 0.0
+# # Internal horizontal resolution scale multiplier
+# resolution_scale_x = 2
+# # Internal vertical resolution scale multiplier
+# resolution_scale_y = 2
+# # Anisotropic filtering override
+# anisotropic_override = 4
+
+# [gpu.xenos]
+# # EDRAM resolve readback mode: "none", "fast", "some", or "full"
+# readback_resolve = "fast"
+# # Allow invalid texture/vertex fetch constants without failing
+# allow_invalid_fetch_constants = true
+# # Letterbox presentation to preserve aspect ratio
+# present_letterbox = true
+
+# [log]
+# # Log verbosity level (e.g. "trace", "debug", "info", "warn", "error")
+# level = "info"
+# # Minimum log level that triggers an immediate flush
+# flush_level = "error"

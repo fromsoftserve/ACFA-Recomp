@@ -30,3 +30,15 @@ endif ()
 
 rexglue_setup_target(acfa)
 target_link_libraries(acfa PRIVATE acfa_common)
+
+add_custom_command(TARGET acfa POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/gamecontrollerdb.txt"
+    "$<TARGET_FILE_DIR:acfa>/gamecontrollerdb.txt"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/acfa.toml"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/acfa.toml"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMENT "Deploying runtime config files for acfa"
+  VERBATIM
+)
