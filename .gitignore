@@ -8,6 +8,8 @@ Armored Core - For Answer*/
 # Local SDK and toolchain staging
 sdk/
 tools/
+thirdparty/
+user/
 
 # ReXGlue generated code and build output
 generated/

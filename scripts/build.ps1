@@ -3,13 +3,20 @@ param(
     [string]$Action = "all",
 
     [ValidateSet("Debug", "RelWithDebInfo", "Release")]
-    [string]$Config = "RelWithDebInfo"
+    [string]$Config = "RelWithDebInfo",
+
+    [bool]$UseSourceSdk = $false
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $SdkRoot = Join-Path $RepoRoot "sdk\rexglue-0.15.0\win-amd64"
+$SourceSdkRoot = Join-Path $RepoRoot "thirdparty\rexglue-sdk"
+$HasSourceSdk = Test-Path (Join-Path $SourceSdkRoot "CMakeLists.txt")
+if (-not $PSBoundParameters.ContainsKey("UseSourceSdk")) {
+    $UseSourceSdk = $HasSourceSdk
+}
 $LlvmBin = Join-Path $RepoRoot "tools\llvm-22\bin"
 $SdkBin = Join-Path $SdkRoot "bin"
 $VsRoot = "C:\Program Files\Microsoft Visual Studio\2022\Community"
@@ -58,17 +65,52 @@ Push-Location $RepoRoot
 try {
     $PresetConfig = $Config.ToLowerInvariant()
     $SdkPrefixForward = $SdkRoot -replace "\\", "/"
+    $SourceSdkForward = ($SourceSdkRoot -replace "\\", "/").TrimEnd("/")
+    $BuildDir = Join-Path $RepoRoot "out\build\win-amd64"
 
     if ($Action -eq "codegen" -or $Action -eq "all") {
         New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "out") | Out-Null
-        & (Join-Path $SdkBin "rexglue.exe") codegen (Join-Path $RepoRoot "acfa_manifest.toml")
+        $RexGlueExe = Join-Path $SdkBin "rexglue.exe"
+        if (-not (Test-Path $RexGlueExe)) {
+            $RexGlueCandidates = @(
+                (Join-Path $BuildDir "$Config\rexglue.exe"),
+                (Join-Path $BuildDir "Release\rexglue.exe"),
+                (Join-Path $BuildDir "RelWithDebInfo\rexglue.exe"),
+                (Join-Path $BuildDir "rexglue.exe"),
+                (Join-Path $BuildDir "bin\rexglue.exe")
+            )
+            $RexGlueExe = $RexGlueCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $RexGlueExe) {
+                throw "rexglue.exe not found in $SdkBin or under $BuildDir"
+            }
+        }
+        & $RexGlueExe codegen (Join-Path $RepoRoot "acfa_manifest.toml")
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
     }
 
     if ($Action -eq "configure" -or $Action -eq "all") {
-        cmake --preset win-amd64 "-DCMAKE_PREFIX_PATH=$SdkPrefixForward"
+        if ($UseSourceSdk) {
+            $CacheFile = Join-Path $BuildDir "CMakeCache.txt"
+            $ExpectedCacheEntry = "REXSDK_DIR:PATH=$SourceSdkForward"
+            if (Test-Path $CacheFile) {
+                $HasExpectedRexSdk = Get-Content -Path $CacheFile | Where-Object {
+                    ($_ -replace "\\", "/").Trim().TrimEnd("/") -eq $ExpectedCacheEntry
+                } | Select-Object -First 1
+                if (-not $HasExpectedRexSdk) {
+                    Remove-Item -Force $CacheFile
+                    $CMakeFilesDir = Join-Path $BuildDir "CMakeFiles"
+                    if (Test-Path $CMakeFilesDir) {
+                        Remove-Item -Recurse -Force $CMakeFilesDir
+                    }
+                }
+            }
+            cmake --preset win-amd64 "-DREXSDK_DIR=$SourceSdkForward" "-DREXGLUE_BUILD_TESTS=OFF" "-DPYTHON_EXECUTABLE=C:/Python315/python.exe"
+        }
+        else {
+            cmake --preset win-amd64 "-DCMAKE_PREFIX_PATH=$SdkPrefixForward"
+        }
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

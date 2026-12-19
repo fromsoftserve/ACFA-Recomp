@@ -19,7 +19,7 @@
 
 # [gpu.xenos]
 # # EDRAM resolve readback mode: "none", "fast", "some", or "full"
-# readback_resolve = "fast"
+# readback_resolve = "some"
 # # Allow invalid texture/vertex fetch constants without failing
 # allow_invalid_fetch_constants = true
 # # Letterbox presentation to preserve aspect ratio

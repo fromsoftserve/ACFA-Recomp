@@ -1,6 +1,10 @@
 // acfa - ReXGlue Recompiled Project
 
+#include <filesystem>
+#include <system_error>
+
 #include <rex/app/title_app.h>
+#include <rex/platform/file.h>
 #include <rex/settings_registry.h>
 
 #include "generated/default/acfa_init.h"
@@ -11,11 +15,31 @@ class AcfaApp : public rex::app::TitleApp {
 
  protected:
   [[nodiscard]] rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+    std::error_code ec;
+    for (auto current = rex::platform::GetExecutableFolder(); !current.empty();) {
+      const auto user_dir = current / "user";
+      const bool has_manifest =
+          std::filesystem::is_regular_file(current / "acfa_manifest.toml", ec) && !ec;
+      ec.clear();
+      const bool has_user_dir = std::filesystem::is_directory(user_dir, ec) && !ec;
+      ec.clear();
+      if (has_manifest && has_user_dir) {
+        REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "app.user_root",
+                                      user_dir.generic_string()));
+        break;
+      }
+      const auto parent = current.parent_path();
+      if (parent == current) {
+        break;
+      }
+      current = parent;
+    }
+
     REX_TRY_VOID(
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.allow_invalid_fetch_constants",
                          "true"));
     REX_TRY_VOID(
-        settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.readback_resolve", "fast"));
+        settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.readback_resolve", "some"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.anisotropic_override", "4"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.resolution_scale_x", "2"));
