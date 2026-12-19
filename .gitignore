@@ -1,0 +1,21 @@
+# Game dumps and extracted assets (never commit copyrighted files)
+assets/
+Armored Core - For Answer*/
+*.iso
+*.xiso
+*.xex
+
+# Local SDK and toolchain staging
+sdk/
+tools/
+
+# ReXGlue generated code and build output
+generated/
+out/
+build/
+
+# Logs and IDE/editor files
+*.log
+.vs/
+.vscode/
+compile_commands.json
