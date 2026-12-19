@@ -15,7 +15,7 @@
 # # Internal vertical resolution scale multiplier
 # resolution_scale_y = 2
 # # Anisotropic filtering override
-# anisotropic_override = 4
+# anisotropic_override = 5  # 5 = 16x AF (Range -1..5)
 
 # [gpu.xenos]
 # # EDRAM resolve readback mode: "none", "fast", "some", or "full"

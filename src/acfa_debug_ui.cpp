@@ -3,12 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
 
 #include <imgui.h>
 #include <rex/gpu/acfa_foundation_bridge.h>
 #include <rex/input_keys.h>
+#include <rex/platform/file.h>
 #include <rex/ui/ui_system.h>
 
 #ifdef _WIN32
@@ -37,7 +46,8 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "7: Raw Depth",
     "8: Raw Bitmask GTAO",
     "9: Blurred Bitmask GTAO",
-    "10: GTAO Split Wipe",
+    "10: Phase 2 Split Wipe",
+    "11: Contact Shadows Mask",
 };
 
 constexpr std::array<const char*, 3> kDepthZModeNames = {
@@ -68,6 +78,420 @@ AcfaFoundationBridge* GetBridge() {
 #endif
 }
 
+std::filesystem::path GetF6SettingsPath() {
+  std::error_code ec;
+  const auto exe_dir = rex::platform::GetExecutableFolder();
+  for (auto current = exe_dir; !current.empty();) {
+    const bool has_manifest =
+        std::filesystem::is_regular_file(current / "acfa_manifest.toml", ec) && !ec;
+    ec.clear();
+    if (has_manifest) {
+      return current / "config" / "acfa_f6_settings.ini";
+    }
+    const auto parent = current.parent_path();
+    if (parent == current) {
+      break;
+    }
+    current = parent;
+  }
+  return exe_dir / "acfa_f6_settings.ini";
+}
+
+std::string Trim(std::string_view sv) {
+  const auto is_space = [](unsigned char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  while (!sv.empty() && is_space(static_cast<unsigned char>(sv.front()))) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_space(static_cast<unsigned char>(sv.back()))) {
+    sv.remove_suffix(1);
+  }
+  return std::string(sv);
+}
+
+bool ParseAndStoreFloat(const std::string& val_str, float min_val, float max_val,
+                        std::atomic<float>& dst) {
+  try {
+    const float v = std::stof(val_str);
+    if (!std::isfinite(v)) {
+      return false;
+    }
+    dst.store(std::clamp(v, min_val, max_val), std::memory_order_relaxed);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ParseAndStoreUint(const std::string& val_str, uint32_t min_val, uint32_t max_val,
+                       std::atomic<uint32_t>& dst) {
+  try {
+    const unsigned long v = std::stoul(val_str);
+    const uint32_t clamped =
+        std::clamp(static_cast<uint32_t>(v), min_val, max_val);
+    dst.store(clamped, std::memory_order_relaxed);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
+  const auto path = GetF6SettingsPath();
+  if (out_path) {
+    *out_path = path;
+  }
+  std::error_code ec;
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return false;
+    }
+  }
+
+  std::ofstream out(path, std::ios::out | std::ios::trunc);
+  if (!out.is_open()) {
+    return false;
+  }
+
+  out << std::fixed << std::setprecision(6);
+  out << "# Armored Core: For Answer - F6 Graphics Settings\n";
+  out << "# Automatically loaded on startup.\n\n";
+
+  out << "[gtao]\n";
+  out << "gtao_enabled=" << bridge.gtao_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_strength=" << bridge.gtao_strength.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_power=" << bridge.gtao_power.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_radius=" << bridge.gtao_radius.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_distance_scale=" << bridge.gtao_distance_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "gtao_thickness=" << bridge.gtao_thickness.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_multi_bounce=" << bridge.gtao_multi_bounce.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_emissive_protect=" << bridge.gtao_emissive_protect.load(std::memory_order_relaxed)
+      << '\n';
+  out << "gtao_slices=" << bridge.gtao_slices.load(std::memory_order_relaxed) << '\n';
+  out << "gtao_steps=" << bridge.gtao_steps.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[contact_shadows]\n";
+  out << "contact_shadow_enabled=" << bridge.contact_shadow_enabled.load(std::memory_order_relaxed)
+      << '\n';
+  out << "contact_shadow_strength="
+      << bridge.contact_shadow_strength.load(std::memory_order_relaxed) << '\n';
+  out << "contact_shadow_length=" << bridge.contact_shadow_length.load(std::memory_order_relaxed)
+      << '\n';
+  out << "contact_shadow_dist_scale="
+      << bridge.contact_shadow_dist_scale.load(std::memory_order_relaxed) << '\n';
+  out << "contact_shadow_thickness="
+      << bridge.contact_shadow_thickness.load(std::memory_order_relaxed) << '\n';
+  out << "contact_shadow_bias=" << bridge.contact_shadow_bias.load(std::memory_order_relaxed)
+      << '\n';
+  out << "contact_shadow_steps=" << bridge.contact_shadow_steps.load(std::memory_order_relaxed)
+      << '\n';
+  out << "contact_shadow_flip_sun="
+      << bridge.contact_shadow_flip_sun.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[shadows]\n";
+  out << "shadow_override_enabled="
+      << bridge.shadow_override_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_res_scale=" << bridge.shadow_res_scale.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_c0_split_scale=" << bridge.shadow_c0_split_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_cascade_scale=" << bridge.shadow_cascade_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_force_4cascade=" << bridge.shadow_force_4cascade.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_pancaking_enabled="
+      << bridge.shadow_pancaking_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_caster_extrusion="
+      << bridge.shadow_caster_extrusion.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_disable_caster_cull="
+      << bridge.shadow_disable_caster_cull.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_c0_bias_scale=" << bridge.shadow_c0_bias_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_c1_bias_scale=" << bridge.shadow_c1_bias_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_param_a_scale=" << bridge.shadow_param_a_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_param_b_scale=" << bridge.shadow_param_b_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_gpu_depth_bias_scale="
+      << bridge.shadow_gpu_depth_bias_scale.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_gpu_slope_bias_scale="
+      << bridge.shadow_gpu_slope_bias_scale.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_gpu_slope_bias_add="
+      << bridge.shadow_gpu_slope_bias_add.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_pcf_sync_grid=" << bridge.shadow_pcf_sync_grid.load(std::memory_order_relaxed)
+      << '\n';
+  out << "shadow_pcf_scale=" << bridge.shadow_pcf_scale.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_pcf_jitter=" << bridge.shadow_pcf_jitter.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_darkness_scale=" << bridge.shadow_darkness_scale.load(std::memory_order_relaxed)
+      << '\n';
+
+  out << "\n[debug]\n";
+  out << "depth_reversed_mode=" << bridge.depth_reversed_mode.load(std::memory_order_relaxed)
+      << '\n';
+  out << "auto_camera_planes=" << bridge.auto_camera_planes.load(std::memory_order_relaxed) << '\n';
+  out << "depth_near=" << bridge.depth_near.load(std::memory_order_relaxed) << '\n';
+  out << "depth_far=" << bridge.depth_far.load(std::memory_order_relaxed) << '\n';
+  out << "depth_vis_scale=" << bridge.depth_vis_scale.load(std::memory_order_relaxed) << '\n';
+  out << "decode_scene_7e3=" << bridge.decode_scene_7e3.load(std::memory_order_relaxed) << '\n';
+  out << "shadow_contrast=" << bridge.shadow_contrast.load(std::memory_order_relaxed) << '\n';
+  out << "grid_scale=" << bridge.grid_scale.load(std::memory_order_relaxed) << '\n';
+  out << "matrix_transpose=" << bridge.matrix_transpose.load(std::memory_order_relaxed) << '\n';
+  out << "split_pos=" << bridge.split_pos.load(std::memory_order_relaxed) << '\n';
+
+  out.flush();
+  return out.good();
+}
+
+bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
+  const auto path = GetF6SettingsPath();
+  if (out_path) {
+    *out_path = path;
+  }
+  std::ifstream in(path);
+  if (!in.is_open()) {
+    return false;
+  }
+
+  std::string line;
+  while (std::getline(in, line)) {
+    const std::string trimmed = Trim(line);
+    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' || trimmed[0] == '[') {
+      continue;
+    }
+    const size_t eq = trimmed.find('=');
+    if (eq == std::string::npos) {
+      continue;
+    }
+    const std::string key = Trim(std::string_view(trimmed).substr(0, eq));
+    const std::string val = Trim(std::string_view(trimmed).substr(eq + 1));
+    if (key.empty() || val.empty()) {
+      continue;
+    }
+
+    // [gtao]
+    if (key == "gtao_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.gtao_enabled);
+    } else if (key == "gtao_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.gtao_strength);
+    } else if (key == "gtao_power") {
+      ParseAndStoreFloat(val, 0.5f, 3.0f, bridge.gtao_power);
+    } else if (key == "gtao_radius") {
+      ParseAndStoreFloat(val, 0.3f, 8.0f, bridge.gtao_radius);
+    } else if (key == "gtao_distance_scale") {
+      ParseAndStoreFloat(val, 0.0f, 0.10f, bridge.gtao_distance_scale);
+    } else if (key == "gtao_thickness") {
+      ParseAndStoreFloat(val, 0.1f, 1.0f, bridge.gtao_thickness);
+    } else if (key == "gtao_multi_bounce") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.gtao_multi_bounce);
+    } else if (key == "gtao_emissive_protect") {
+      ParseAndStoreFloat(val, 0.05f, 2.0f, bridge.gtao_emissive_protect);
+    } else if (key == "gtao_slices") {
+      ParseAndStoreUint(val, 1u, 3u, bridge.gtao_slices);
+    } else if (key == "gtao_steps") {
+      ParseAndStoreUint(val, 4u, 8u, bridge.gtao_steps);
+    }
+    // [contact_shadows]
+    else if (key == "contact_shadow_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.contact_shadow_enabled);
+    } else if (key == "contact_shadow_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.contact_shadow_strength);
+    } else if (key == "contact_shadow_length") {
+      ParseAndStoreFloat(val, 0.5f, 15.0f, bridge.contact_shadow_length);
+    } else if (key == "contact_shadow_dist_scale") {
+      ParseAndStoreFloat(val, 0.0f, 0.10f, bridge.contact_shadow_dist_scale);
+    } else if (key == "contact_shadow_thickness") {
+      ParseAndStoreFloat(val, 0.05f, 2.5f, bridge.contact_shadow_thickness);
+    } else if (key == "contact_shadow_bias") {
+      ParseAndStoreFloat(val, 0.005f, 0.25f, bridge.contact_shadow_bias);
+    } else if (key == "contact_shadow_steps") {
+      ParseAndStoreUint(val, 8u, 32u, bridge.contact_shadow_steps);
+    } else if (key == "contact_shadow_flip_sun") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.contact_shadow_flip_sun);
+    }
+    // [shadows]
+    else if (key == "shadow_override_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.shadow_override_enabled);
+    } else if (key == "shadow_res_scale") {
+      ParseAndStoreUint(val, 0u, 4u, bridge.shadow_res_scale);
+    } else if (key == "shadow_c0_split_scale") {
+      ParseAndStoreFloat(val, 0.25f, 2.0f, bridge.shadow_c0_split_scale);
+    } else if (key == "shadow_cascade_scale") {
+      ParseAndStoreFloat(val, 1.0f, 4.0f, bridge.shadow_cascade_scale);
+    } else if (key == "shadow_force_4cascade") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.shadow_force_4cascade);
+    } else if (key == "shadow_pancaking_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.shadow_pancaking_enabled);
+    } else if (key == "shadow_caster_extrusion") {
+      ParseAndStoreFloat(val, 0.0f, 4000.0f, bridge.shadow_caster_extrusion);
+    } else if (key == "shadow_disable_caster_cull") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.shadow_disable_caster_cull);
+    } else if (key == "shadow_c0_bias_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_c0_bias_scale);
+    } else if (key == "shadow_c1_bias_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_c1_bias_scale);
+    } else if (key == "shadow_param_a_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_param_a_scale);
+    } else if (key == "shadow_param_b_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_param_b_scale);
+    } else if (key == "shadow_gpu_depth_bias_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_gpu_depth_bias_scale);
+    } else if (key == "shadow_gpu_slope_bias_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_gpu_slope_bias_scale);
+    } else if (key == "shadow_gpu_slope_bias_add") {
+      ParseAndStoreFloat(val, -4.0f, 4.0f, bridge.shadow_gpu_slope_bias_add);
+    } else if (key == "shadow_pcf_sync_grid") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.shadow_pcf_sync_grid);
+    } else if (key == "shadow_pcf_scale") {
+      ParseAndStoreFloat(val, 0.50f, 2.50f, bridge.shadow_pcf_scale);
+    } else if (key == "shadow_pcf_jitter") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.shadow_pcf_jitter);
+    } else if (key == "shadow_darkness_scale") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_darkness_scale);
+    }
+    // [debug]
+    else if (key == "depth_reversed_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.depth_reversed_mode);
+    } else if (key == "auto_camera_planes") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.auto_camera_planes);
+    } else if (key == "depth_near") {
+      ParseAndStoreFloat(val, 0.01f, 100.0f, bridge.depth_near);
+    } else if (key == "depth_far") {
+      ParseAndStoreFloat(val, 1.0f, 100000.0f, bridge.depth_far);
+    } else if (key == "depth_vis_scale") {
+      ParseAndStoreFloat(val, 1.0f, 2000.0f, bridge.depth_vis_scale);
+    } else if (key == "decode_scene_7e3") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.decode_scene_7e3);
+    } else if (key == "shadow_contrast") {
+      ParseAndStoreFloat(val, 1.0f, 100.0f, bridge.shadow_contrast);
+    } else if (key == "grid_scale") {
+      ParseAndStoreFloat(val, 0.5f, 200.0f, bridge.grid_scale);
+    } else if (key == "matrix_transpose") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.matrix_transpose);
+    } else if (key == "split_pos") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.split_pos);
+    }
+  }
+  return true;
+}
+
+void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
+  const AcfaFoundationBridge defaults{};
+  // [gtao]
+  bridge.gtao_enabled.store(defaults.gtao_enabled.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.gtao_strength.store(defaults.gtao_strength.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.gtao_power.store(defaults.gtao_power.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.gtao_radius.store(defaults.gtao_radius.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.gtao_distance_scale.store(defaults.gtao_distance_scale.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.gtao_thickness.store(defaults.gtao_thickness.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.gtao_multi_bounce.store(defaults.gtao_multi_bounce.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.gtao_emissive_protect.store(
+      defaults.gtao_emissive_protect.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.gtao_slices.store(defaults.gtao_slices.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.gtao_steps.store(defaults.gtao_steps.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  // [contact_shadows]
+  bridge.contact_shadow_enabled.store(
+      defaults.contact_shadow_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.contact_shadow_strength.store(
+      defaults.contact_shadow_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.contact_shadow_length.store(
+      defaults.contact_shadow_length.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.contact_shadow_dist_scale.store(
+      defaults.contact_shadow_dist_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.contact_shadow_thickness.store(
+      defaults.contact_shadow_thickness.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.contact_shadow_bias.store(defaults.contact_shadow_bias.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.contact_shadow_steps.store(defaults.contact_shadow_steps.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.contact_shadow_flip_sun.store(
+      defaults.contact_shadow_flip_sun.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [shadows]
+  bridge.shadow_override_enabled.store(
+      defaults.shadow_override_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.shadow_res_scale.store(defaults.shadow_res_scale.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.shadow_c0_split_scale.store(
+      defaults.shadow_c0_split_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.shadow_cascade_scale.store(defaults.shadow_cascade_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_force_4cascade.store(
+      defaults.shadow_force_4cascade.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.shadow_pancaking_enabled.store(
+      defaults.shadow_pancaking_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.shadow_caster_extrusion.store(
+      defaults.shadow_caster_extrusion.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.shadow_disable_caster_cull.store(
+      defaults.shadow_disable_caster_cull.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.shadow_c0_bias_scale.store(defaults.shadow_c0_bias_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_c1_bias_scale.store(defaults.shadow_c1_bias_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_param_a_scale.store(defaults.shadow_param_a_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_param_b_scale.store(defaults.shadow_param_b_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_gpu_depth_bias_scale.store(
+      defaults.shadow_gpu_depth_bias_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.shadow_gpu_slope_bias_scale.store(
+      defaults.shadow_gpu_slope_bias_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.shadow_gpu_slope_bias_add.store(
+      defaults.shadow_gpu_slope_bias_add.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.shadow_pcf_sync_grid.store(defaults.shadow_pcf_sync_grid.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.shadow_pcf_scale.store(defaults.shadow_pcf_scale.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.shadow_pcf_jitter.store(defaults.shadow_pcf_jitter.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.shadow_darkness_scale.store(
+      defaults.shadow_darkness_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [debug]
+  bridge.depth_reversed_mode.store(defaults.depth_reversed_mode.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.auto_camera_planes.store(defaults.auto_camera_planes.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.depth_near.store(defaults.depth_near.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.depth_far.store(defaults.depth_far.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+  bridge.depth_vis_scale.store(defaults.depth_vis_scale.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.decode_scene_7e3.store(defaults.decode_scene_7e3.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.shadow_contrast.store(defaults.shadow_contrast.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.grid_scale.store(defaults.grid_scale.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.matrix_transpose.store(defaults.matrix_transpose.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.split_pos.store(defaults.split_pos.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+}
+
+void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
+  static bool loaded = false;
+  if (!loaded && bridge) {
+    loaded = true;
+    LoadF6Settings(*bridge);
+  }
+}
+
 class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
  public:
   bool WantsExclusiveInput() const override { return false; }
@@ -81,6 +505,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     }
 
     AcfaFoundationBridge* bridge = GetBridge();
+    EnsureF6SettingsLoaded(bridge);
     if (!bridge) {
       ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "D3D12 Foundation: Not loaded");
       ImGui::TextDisabled("Waiting for rexgpu-xenos-d3d12.dll...");
@@ -93,6 +518,38 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "D3D12 Foundation: Active");
     } else {
       ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Waiting for first frame...");
+    }
+
+    if (ImGui::Button("Save Settings")) {
+      std::filesystem::path saved_path;
+      if (SaveF6Settings(*bridge, &saved_path)) {
+        status_ok_ = true;
+        status_msg_ = "Saved settings to " + saved_path.filename().generic_string();
+      } else {
+        status_ok_ = false;
+        status_msg_ = "Failed to save settings";
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reload")) {
+      if (LoadF6Settings(*bridge)) {
+        status_ok_ = true;
+        status_msg_ = "Reloaded settings";
+      } else {
+        status_ok_ = false;
+        status_msg_ = "No saved file yet";
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset Defaults")) {
+      ResetF6SettingsToDefaults(*bridge);
+      status_ok_ = true;
+      status_msg_ = "Reset to defaults (unsaved)";
+    }
+    if (!status_msg_.empty()) {
+      const ImVec4 color =
+          status_ok_ ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.55f, 0.3f, 1.0f);
+      ImGui::TextColored(color, "%s", status_msg_.c_str());
     }
 
     ImGui::Separator();
@@ -122,6 +579,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
     // Bitmask GTAO (Effect #1)
     if (ImGui::CollapsingHeader("Bitmask GTAO (Effect #1)", ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::PushID("gtao");
       bool gtao_enabled = bridge->gtao_enabled.load(std::memory_order_relaxed) != 0;
       if (ImGui::Checkbox("Enable Bitmask GTAO", &gtao_enabled)) {
         bridge->gtao_enabled.store(gtao_enabled ? 1u : 0u, std::memory_order_relaxed);
@@ -171,6 +629,203 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       } else {
         ImGui::TextDisabled("GTAO: Idle");
       }
+      ImGui::PopID();
+    }
+
+    // Contact Shadows (Effect #2)
+    if (ImGui::CollapsingHeader("Contact Shadows (Effect #2)", ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::PushID("contact_shadows");
+      bool cs_enabled = bridge->contact_shadow_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Enable Contact Shadows", &cs_enabled)) {
+        bridge->contact_shadow_enabled.store(cs_enabled ? 1u : 0u, std::memory_order_relaxed);
+      }
+      float cs_strength = bridge->contact_shadow_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Strength", &cs_strength, 0.0f, 1.0f, "%.2f")) {
+        bridge->contact_shadow_strength.store(cs_strength, std::memory_order_relaxed);
+      }
+      float cs_length = bridge->contact_shadow_length.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Ray Length (m)", &cs_length, 0.5f, 15.0f, "%.2f")) {
+        bridge->contact_shadow_length.store(cs_length, std::memory_order_relaxed);
+      }
+      float cs_dist_scale = bridge->contact_shadow_dist_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Dist Scale", &cs_dist_scale, 0.0f, 0.10f, "%.3f")) {
+        bridge->contact_shadow_dist_scale.store(cs_dist_scale, std::memory_order_relaxed);
+      }
+      float cs_thickness = bridge->contact_shadow_thickness.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Thickness (m)", &cs_thickness, 0.05f, 2.5f, "%.2f")) {
+        bridge->contact_shadow_thickness.store(cs_thickness, std::memory_order_relaxed);
+      }
+      float cs_bias = bridge->contact_shadow_bias.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Depth Bias (m)", &cs_bias, 0.005f, 0.25f, "%.3f")) {
+        bridge->contact_shadow_bias.store(cs_bias, std::memory_order_relaxed);
+      }
+      int cs_steps = static_cast<int>(bridge->contact_shadow_steps.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Steps", &cs_steps, 8, 32)) {
+        bridge->contact_shadow_steps.store(static_cast<uint32_t>(cs_steps),
+                                           std::memory_order_relaxed);
+      }
+      bool cs_flip_sun = bridge->contact_shadow_flip_sun.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Flip Sun Dir", &cs_flip_sun)) {
+        bridge->contact_shadow_flip_sun.store(cs_flip_sun ? 1u : 0u, std::memory_order_relaxed);
+      }
+      const bool sun_locked = bridge->sun_dir_locked.load(std::memory_order_relaxed) != 0;
+      if (sun_locked) {
+        const float sx = bridge->sun_dir_world_x.load(std::memory_order_relaxed);
+        const float sy = bridge->sun_dir_world_y.load(std::memory_order_relaxed);
+        const float sz = bridge->sun_dir_world_z.load(std::memory_order_relaxed);
+        const bool cs_applied =
+            bridge->contact_shadow_applied.load(std::memory_order_relaxed) != 0;
+        ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                           "Sun Dir: Locked (%.2f, %.2f, %.2f) | %s", sx, sy, sz,
+                           cs_applied ? "Applied" : "Idle");
+      } else {
+        ImGui::TextDisabled("Sun Dir: Searching...");
+      }
+
+      ImGui::Separator();
+      ImGui::TextUnformatted("Shadow Cascade Upgrade");
+      bool shadow_override = bridge->shadow_override_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Enable Cascade Scale", &shadow_override)) {
+        bridge->shadow_override_enabled.store(shadow_override ? 1u : 0u, std::memory_order_relaxed);
+      }
+      bool force_4c = bridge->shadow_force_4cascade.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Force Full 4-Cascade Receiver", &force_4c)) {
+        bridge->shadow_force_4cascade.store(force_4c ? 1u : 0u, std::memory_order_relaxed);
+      }
+      bool pancaking = bridge->shadow_pancaking_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Shadow Pancaking (No Near Clip)", &pancaking)) {
+        bridge->shadow_pancaking_enabled.store(pancaking ? 1u : 0u, std::memory_order_relaxed);
+      }
+      bool disable_cull = bridge->shadow_disable_caster_cull.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Disable Caster Frustum Cull", &disable_cull)) {
+        bridge->shadow_disable_caster_cull.store(disable_cull ? 1u : 0u, std::memory_order_relaxed);
+      }
+      static const char* const kShadowResNames[] = {
+          "Match Screen Scale",
+          "1x — Vanilla (960/casc)",
+          "2x — High (1920/casc)",
+          "3x — Very High (2880/casc)",
+          "4x — Ultra (3840/casc)",
+      };
+      int shadow_res = static_cast<int>(bridge->shadow_res_scale.load(std::memory_order_relaxed));
+      shadow_res = std::clamp(shadow_res, 0, 4);
+      if (ImGui::Combo("Shadow Resolution", &shadow_res, kShadowResNames, 5)) {
+        bridge->shadow_res_scale.store(static_cast<uint32_t>(shadow_res),
+                                       std::memory_order_relaxed);
+      }
+      float c0_split_scale = bridge->shadow_c0_split_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Cascade 0 Split Scale", &c0_split_scale, 0.25f, 2.00f, "%.2fx")) {
+        bridge->shadow_c0_split_scale.store(c0_split_scale, std::memory_order_relaxed);
+      }
+      float cascade_scale = bridge->shadow_cascade_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Cascade Dist Scale", &cascade_scale, 1.0f, 4.0f, "%.2fx")) {
+        bridge->shadow_cascade_scale.store(cascade_scale, std::memory_order_relaxed);
+      }
+      {
+        const uint32_t eff_s = bridge->shadow_active_res_scale.load(std::memory_order_relaxed);
+        const bool hi_atlas = bridge->shadow_hi_atlas_active.load(std::memory_order_relaxed) != 0;
+        const uint32_t disp_s = eff_s > 0 ? eff_s : (shadow_res > 0 ? static_cast<uint32_t>(shadow_res) : 1u);
+        ImGui::Text("Shadow Atlas: %ux%u (%ux/casc, %s)", 1920u * disp_s, 1920u * disp_s,
+                    960u * disp_s, hi_atlas ? "Dedicated Hi-Res" : "Native");
+      }
+      float caster_ext = bridge->shadow_caster_extrusion.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Caster Extrusion (m)", &caster_ext, 0.0f, 4000.0f, "%.0f m")) {
+        bridge->shadow_caster_extrusion.store(caster_ext, std::memory_order_relaxed);
+      }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Directional Shadow Bias");
+      float c0_bias_scale = bridge->shadow_c0_bias_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("C0 Bias Scale", &c0_bias_scale, 0.00f, 2.00f, "%.2fx")) {
+        bridge->shadow_c0_bias_scale.store(c0_bias_scale, std::memory_order_relaxed);
+      }
+      float c1_bias_scale = bridge->shadow_c1_bias_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("C1+ Bias Scale", &c1_bias_scale, 0.00f, 2.00f, "%.2fx")) {
+        bridge->shadow_c1_bias_scale.store(c1_bias_scale, std::memory_order_relaxed);
+      }
+      float param_a_scale = bridge->shadow_param_a_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Bias Param A Scale", &param_a_scale, 0.00f, 2.00f, "%.2fx")) {
+        bridge->shadow_param_a_scale.store(param_a_scale, std::memory_order_relaxed);
+      }
+      float param_b_scale = bridge->shadow_param_b_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Bias Param B Scale", &param_b_scale, 0.00f, 2.00f, "%.2fx")) {
+        bridge->shadow_param_b_scale.store(param_b_scale, std::memory_order_relaxed);
+      }
+      float gpu_depth_bias_scale =
+          bridge->shadow_gpu_depth_bias_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("GPU DepthBias Scale", &gpu_depth_bias_scale, 0.00f, 2.00f,
+                             "%.2fx")) {
+        bridge->shadow_gpu_depth_bias_scale.store(gpu_depth_bias_scale, std::memory_order_relaxed);
+      }
+      float gpu_slope_bias_scale =
+          bridge->shadow_gpu_slope_bias_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("GPU SlopeBias Scale", &gpu_slope_bias_scale, 0.00f, 2.00f,
+                             "%.2fx")) {
+        bridge->shadow_gpu_slope_bias_scale.store(gpu_slope_bias_scale, std::memory_order_relaxed);
+      }
+      float gpu_slope_bias_add = bridge->shadow_gpu_slope_bias_add.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("GPU SlopeBias Add", &gpu_slope_bias_add, -4.0f, 4.0f, "%+.2f")) {
+        bridge->shadow_gpu_slope_bias_add.store(gpu_slope_bias_add, std::memory_order_relaxed);
+      }
+      ImGui::Separator();
+      ImGui::TextUnformatted("Shadow Softness & Contrast");
+      bool pcf_sync_grid = bridge->shadow_pcf_sync_grid.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Sync 3x3 Bilinear Grid (Fix Sawtooth)", &pcf_sync_grid)) {
+        bridge->shadow_pcf_sync_grid.store(pcf_sync_grid ? 1u : 0u, std::memory_order_relaxed);
+      }
+      float pcf_scale = bridge->shadow_pcf_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("PCF Softness", &pcf_scale, 0.50f, 2.50f, "%.2fx")) {
+        bridge->shadow_pcf_scale.store(pcf_scale, std::memory_order_relaxed);
+      }
+      ImGui::SetItemTooltip("1.00x = matched 3x3 bilinear tent, 0.50x = sharp native 2x");
+      float pcf_jitter = bridge->shadow_pcf_jitter.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("PCF Rotation Jitter", &pcf_jitter, 0.00f, 1.00f, "%.2f")) {
+        bridge->shadow_pcf_jitter.store(pcf_jitter, std::memory_order_relaxed);
+      }
+      float darkness_scale = bridge->shadow_darkness_scale.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Shadow Contrast / Darkness", &darkness_scale, 0.00f, 2.00f,
+                             "%.2fx")) {
+        bridge->shadow_darkness_scale.store(darkness_scale, std::memory_order_relaxed);
+      }
+      const bool shadow_hook_active =
+          bridge->shadow_hook_active.load(std::memory_order_relaxed) != 0;
+      if (shadow_hook_active) {
+        ImGui::Text("Vanilla Splits: %.1f / %.1f / %.1f / %.1f / %.1f",
+                    bridge->shadow_orig_split0.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_split1.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_split2.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_split3.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_split4.load(std::memory_order_relaxed));
+        ImGui::Text("Active Splits:  %.1f / %.1f / %.1f / %.1f / %.1f",
+                    bridge->shadow_active_split0.load(std::memory_order_relaxed),
+                    bridge->shadow_active_split1.load(std::memory_order_relaxed),
+                    bridge->shadow_active_split2.load(std::memory_order_relaxed),
+                    bridge->shadow_active_split3.load(std::memory_order_relaxed),
+                    bridge->shadow_active_split4.load(std::memory_order_relaxed));
+        ImGui::Text("Single-Cascade Shortcuts/Frame: %u (%s)",
+                    bridge->shadow_single_cascade_last_frame.load(std::memory_order_relaxed),
+                    force_4c ? "Bypassed" : "Active");
+        ImGui::Text("Caster Extrusion: %.0f m -> %.0f m | Culled/Frame: %u",
+                    bridge->shadow_orig_extrusion.load(std::memory_order_relaxed),
+                    bridge->shadow_active_extrusion.load(std::memory_order_relaxed),
+                    bridge->shadow_caster_culled_last_frame.load(std::memory_order_relaxed));
+        ImGui::Text("CPU Bias (C0/C1+/A/B): %.5f / %.5f / %.5f / %.5f",
+                    bridge->shadow_orig_c0_bias.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_c1_bias.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_param_a.load(std::memory_order_relaxed),
+                    bridge->shadow_orig_param_b.load(std::memory_order_relaxed));
+        ImGui::Text("GPU Bias (Const/Slope): %.2f / %.2f",
+                    bridge->shadow_gpu_orig_depth_bias.load(std::memory_order_relaxed),
+                    bridge->shadow_gpu_orig_slope_bias.load(std::memory_order_relaxed));
+        ImGui::Text("Shadow Darkness (c73): %.2f -> %.2f",
+                    bridge->shadow_orig_darkness.load(std::memory_order_relaxed),
+                    bridge->shadow_active_darkness.load(std::memory_order_relaxed));
+        ImGui::Text("PCF Bilinear Grid: %.0f -> %.0f",
+                    bridge->shadow_orig_pcf_grid_freq.load(std::memory_order_relaxed),
+                    bridge->shadow_active_pcf_grid_freq.load(std::memory_order_relaxed));
+      } else {
+        ImGui::TextDisabled("Shadow Hook: Waiting for 3D scene...");
+      }
+      ImGui::PopID();
     }
 
     ImGui::Separator();
@@ -227,7 +882,8 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       bridge->decode_scene_7e3.store(decode_7e3 ? 1u : 0u, std::memory_order_relaxed);
     }
     float shadow_contrast = bridge->shadow_contrast.load(std::memory_order_relaxed);
-    if (ImGui::SliderFloat("Shadow Contrast", &shadow_contrast, 1.0f, 100.0f, "%.1f")) {
+    if (ImGui::SliderFloat("Shadow Map Contrast (View 5)", &shadow_contrast, 1.0f, 100.0f,
+                           "%.1f")) {
       bridge->shadow_contrast.store(shadow_contrast, std::memory_order_relaxed);
     }
 
@@ -301,6 +957,10 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     ImGui::End();
     return open;
   }
+
+ private:
+  std::string status_msg_;
+  bool status_ok_ = true;
 };
 
 class AcfaDebugViewCyclerOverlay final : public rex::ui::DialogBase {
@@ -344,6 +1004,7 @@ std::unique_ptr<rex::ui::IDialog> CreateAcfaFrameDumperOverlay(rex::ui::IUISyste
 }  // namespace
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
+  EnsureF6SettingsLoaded(GetBridge());
   static constexpr std::array<rex::ui::OverlayConfig, 3> kOverlays = {{
       {"acfa_debug", {rex::VirtualKey::kF6}, &CreateAcfaDebugPanelOverlay},
       {"acfa_debug_view_cycle", {rex::VirtualKey::kF8}, &CreateAcfaDebugViewCyclerOverlay},
