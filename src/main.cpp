@@ -7,6 +7,7 @@
 #include <rex/platform/file.h>
 #include <rex/settings_registry.h>
 
+#include "acfa_debug_ui.h"
 #include "generated/default/acfa_init.h"
 
 class AcfaApp : public rex::app::TitleApp {
@@ -45,6 +46,12 @@ class AcfaApp : public rex::app::TitleApp {
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.resolution_scale_x", "2"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.resolution_scale_y", "2"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "log.flush_level", "error"));
+    return rex::Ok();
+  }
+
+  [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
+    REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
     return rex::Ok();
   }
 };

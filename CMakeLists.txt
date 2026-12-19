@@ -23,9 +23,9 @@ add_library(acfa_common OBJECT ${ACFA_HOST_SOURCES})
 rexglue_setup_host_library(acfa_common)
 
 if (WIN32)
-  add_executable(acfa WIN32 src/main.cpp)
+  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp)
 else ()
-  add_executable(acfa src/main.cpp)
+  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp)
 endif ()
 
 rexglue_setup_target(acfa)
