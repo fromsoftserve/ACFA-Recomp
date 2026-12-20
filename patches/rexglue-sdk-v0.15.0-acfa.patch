@@ -110015,3 +110015,72 @@ index 4892b3e..44bc9b5 100644
    /**
     * Reads gpu.anisotropic_override.
     *
+diff --git a/src/hid/sdl3/sdl3_input_driver.cpp b/src/hid/sdl3/sdl3_input_driver.cpp
+index 56d7a2e..423eed8 100644
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -170,9 +170,11 @@ struct SDL3InputDriver::State {
+   };
+ 
+   IDriverContext* context = nullptr;
++  std::weak_ptr<State> weak_self;
+   std::atomic<u64> revision{1};
+   std::atomic<bool> running{false};
+   std::atomic<size_t> unflushed{0};
++  mutable std::atomic<bool> pump_pending{false};
+ 
+   std::mutex event_mutex;
+   std::vector<SDL_Event> pending;
+@@ -402,7 +404,19 @@ void SDL3InputDriver::State::Pump() const {
+   if (!running || !events_up) {
+     return;
+   }
+-  std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
++  bool expected = false;
++  if (!pump_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
++    return;
++  }
++  std::weak_ptr<State> weak = weak_self;
++  context->PostToUIThread([weak = std::move(weak)]() {
++    if (auto s = weak.lock()) {
++      s->pump_pending.store(false, std::memory_order_release);
++      if (s->running && s->events_up) {
++        SDL_PumpEvents();
++      }
++    }
++  });
+ }
+ 
+ SDL3InputDriver::SDL3InputDriver() : SettingOwner("hid.sdl") {}
+@@ -415,6 +429,7 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
+   REX_TRY_VOID(context.GetSettingsRegistry().Register(*this));
+ 
+   state_ = std::make_shared<State>();
++  state_->weak_self = state_;
+   state_->context = &context;
+   state_->running = true;
+ 
+@@ -461,6 +476,7 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
+           }
+         }
+         REXHID_INFO("SDL input driver initialized");
++        SDL_PumpEvents();
+       });
+   if (!ran) {
+     state_->running = false;
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index 0664bbd..851b82a 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -622,10 +622,10 @@ void UISystem::ShowPrompt(ui::PromptConfig config, MoveOnlyFunction<void(ui::Pro
+     st.imgui->AddDialog(std::make_unique<ui::PromptDialog>(
+         std::move(config),
+         ui::PromptDone([this, done = std::move(done)](ui::PromptResult r) mutable {
+-          done(std::move(r));
+           State& inner = *state_;
+           --inner.prompt_count;
+           inner.SyncOverlayBlock();
++          done(std::move(r));
+         })));
+   });
+ }
