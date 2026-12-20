@@ -10,7 +10,25 @@ $ErrorActionPreference = "Stop"
 $LauncherRoot = Resolve-Path $PSScriptRoot
 $RepoRoot = Resolve-Path (Join-Path $LauncherRoot "..")
 $LlvmBin = Join-Path $RepoRoot "tools\llvm-22\bin"
-$VsRoot = "C:\Program Files\Microsoft Visual Studio\2022\Community"
+
+# Locate Visual Studio 2022 installation via vswhere, falling back to standard paths.
+$VsRoot = $null
+$VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) {
+    $VsRoot = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+}
+if (-not $VsRoot) {
+    $VsCandidates = @(
+        "C:\Program Files\Microsoft Visual Studio\2022\Community",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
+        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
+        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools"
+    )
+    $VsRoot = $VsCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $VsRoot) {
+    throw "Visual Studio 2022 (with C++ x64 build tools) not found. Install VS 2022 or Build Tools."
+}
 $CmakeBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 $NinjaBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 
@@ -49,10 +67,25 @@ $env:LIB = @(
     (Join-Path $SdkLibRoot "um\x64")
 ) -join ";"
 
-$env:PATH = "$LlvmBin;$CmakeBin;$NinjaBin;$MsvcBin;$SdkBinRoot;$env:PATH"
+$PathEntries = @()
+if (Test-Path $LlvmBin) { $PathEntries += $LlvmBin }
+if (Test-Path $CmakeBin) { $PathEntries += $CmakeBin }
+if (Test-Path $NinjaBin) { $PathEntries += $NinjaBin }
+$PathEntries += @($MsvcBin, $SdkBinRoot, $env:PATH)
+$env:PATH = $PathEntries -join ";"
 
 $BuildDir = Join-Path $LauncherRoot "out\build"
-$ClangCxx = (Join-Path $LlvmBin "clang++.exe") -replace "\\", "/"
+$LocalClangCxx = Join-Path $LlvmBin "clang++.exe"
+if (Test-Path $LocalClangCxx) {
+    $ClangCxx = $LocalClangCxx -replace "\\", "/"
+}
+else {
+    $ClangCmd = Get-Command clang++ -ErrorAction SilentlyContinue
+    if (-not $ClangCmd) {
+        throw "clang++ not found in $LlvmBin or on PATH. Install LLVM/Clang 22."
+    }
+    $ClangCxx = $ClangCmd.Source -replace "\\", "/"
+}
 
 Push-Location $LauncherRoot
 try {

@@ -24,3 +24,11 @@ compile_commands.json
 
 # User graphics tuning
 config/acfa_f6_settings.ini
+
+# Local agent rules, release staging, official artwork, and archives
+.agents/
+dist/
+launcher/assets/
+*.zip
+*.7z
+*.pdb

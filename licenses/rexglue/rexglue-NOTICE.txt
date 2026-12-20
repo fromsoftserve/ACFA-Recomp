@@ -1,0 +1,20 @@
+The rexglue tool (rexglue.exe) includes the PowerPC disassembler of GNU binutils
+(thirdparty/disasm/ppc-dis.c), which is licensed under the GNU General Public
+License version 2 or, at your option, any later version (GPL-2.0-or-later).
+Accordingly, the rexglue.exe tool as a whole is distributed under GPL 2.0 or later.
+
+The ReXGlue SDK libraries and runtime stay under the SDK BSD 3-Clause license,
+and titles built with the SDK (such as acfa.exe) and the launcher
+(acfa_launcher.exe) do not link GNU binutils disassembler code.
+
+Corresponding source code:
+- Upstream ReXGlue SDK v0.15.0:
+  https://github.com/rexglue/rexglue-sdk/tree/v0.15.0
+- AC:FA Recomp SDK patch set (cumulative diff against v0.15.0):
+  https://github.com/fromsoftserve/ACFA-Recomp/blob/main/patches/rexglue-sdk-v0.15.0-acfa.patch
+
+License texts included in this distribution:
+- rexglue-COPYING.txt (GPL v2)
+- licenses/rexglue/rexglue-COPYING.txt
+- licenses/disasm/COPYING
+- licenses/rexglue/LICENSE (BSD 3-Clause for SDK libraries/runtime)

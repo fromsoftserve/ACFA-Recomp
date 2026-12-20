@@ -5,7 +5,9 @@ param(
     [ValidateSet("Debug", "RelWithDebInfo", "Release")]
     [string]$Config = "RelWithDebInfo",
 
-    [bool]$UseSourceSdk = $false
+    [bool]$UseSourceSdk = $false,
+
+    [string]$PythonExecutable = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,7 +21,25 @@ if (-not $PSBoundParameters.ContainsKey("UseSourceSdk")) {
 }
 $LlvmBin = Join-Path $RepoRoot "tools\llvm-22\bin"
 $SdkBin = Join-Path $SdkRoot "bin"
-$VsRoot = "C:\Program Files\Microsoft Visual Studio\2022\Community"
+
+# Locate Visual Studio 2022 installation via vswhere, falling back to standard paths.
+$VsRoot = $null
+$VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) {
+    $VsRoot = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+}
+if (-not $VsRoot) {
+    $VsCandidates = @(
+        "C:\Program Files\Microsoft Visual Studio\2022\Community",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
+        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
+        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools"
+    )
+    $VsRoot = $VsCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $VsRoot) {
+    throw "Visual Studio 2022 (with C++ x64 build tools) not found. Install VS 2022 or Build Tools."
+}
 $CmakeBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 $NinjaBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 
@@ -58,8 +78,14 @@ $env:LIB = @(
     (Join-Path $SdkLibRoot "um\x64")
 ) -join ";"
 
-# Ensure LLVM 22.1.8 and ReXGlue v0.15.0 appear before any VS-bundled LLVM tools.
-$env:PATH = "$LlvmBin;$SdkBin;$CmakeBin;$NinjaBin;$MsvcBin;$SdkBinRoot;$env:PATH"
+# Ensure LLVM 22 and ReXGlue tools appear before any VS-bundled LLVM tools when staged locally.
+$PathEntries = @()
+if (Test-Path $LlvmBin) { $PathEntries += $LlvmBin }
+if (Test-Path $SdkBin) { $PathEntries += $SdkBin }
+if (Test-Path $CmakeBin) { $PathEntries += $CmakeBin }
+if (Test-Path $NinjaBin) { $PathEntries += $NinjaBin }
+$PathEntries += @($MsvcBin, $SdkBinRoot, $env:PATH)
+$env:PATH = $PathEntries -join ";"
 
 Push-Location $RepoRoot
 try {
@@ -106,7 +132,19 @@ try {
                     }
                 }
             }
-            cmake --preset win-amd64 "-DREXSDK_DIR=$SourceSdkForward" "-DREXGLUE_BUILD_TESTS=OFF" "-DPYTHON_EXECUTABLE=C:/Python315/python.exe"
+            $CmakeArgs = @("--preset", "win-amd64", "-DREXSDK_DIR=$SourceSdkForward", "-DREXGLUE_BUILD_TESTS=OFF")
+            if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+                $PyForward = ($PythonExecutable -replace "\\", "/")
+                $CmakeArgs += "-DPYTHON_EXECUTABLE=$PyForward"
+            }
+            else {
+                $PyCmd = Get-Command python -ErrorAction SilentlyContinue
+                if ($PyCmd) {
+                    $PyForward = ($PyCmd.Source -replace "\\", "/")
+                    $CmakeArgs += "-DPYTHON_EXECUTABLE=$PyForward"
+                }
+            }
+            cmake @CmakeArgs
         }
         else {
             cmake --preset win-amd64 "-DCMAKE_PREFIX_PATH=$SdkPrefixForward"
