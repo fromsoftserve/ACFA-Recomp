@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <rex/gpu/acfa_foundation_bridge.h>
 #include <rex/memory/endian.h>
 #include <rex/ppc/hook.h>
@@ -27,6 +28,12 @@ rex::gpu::AcfaFoundationBridge* GetBridge() {
     return cached;
   }
   HMODULE module = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
+  if (!module) {
+    module = GetModuleHandleW(L"rexgpu-xenos-d3d12rd.dll");
+  }
+  if (!module) {
+    module = GetModuleHandleW(L"rexgpu-xenos-d3d12d.dll");
+  }
   if (!module) {
     return nullptr;
   }
@@ -185,6 +192,74 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   }
 
   original(shadow_mgr, camera, light_dir);
+
+  if (bridge && camera != 0) {
+    float raw_v[16]{};
+    float raw_vp[16]{};
+    bool all_finite = true;
+    for (rex::u32 i = 0; i < 16u; ++i) {
+      raw_v[i] = rex::memory::load_and_swap<rex::f32>(base + camera + 0u + i * 4u);
+      raw_vp[i] = rex::memory::load_and_swap<rex::f32>(base + camera + 336u + i * 4u);
+      if (!std::isfinite(raw_v[i]) || !std::isfinite(raw_vp[i]) || std::fabs(raw_v[i]) > 1e7f ||
+          std::fabs(raw_vp[i]) > 1e7f) {
+        all_finite = false;
+        break;
+      }
+    }
+    if (all_finite) {
+      auto transpose4 = [](const float src[16], float dst[16]) {
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            dst[r * 4 + c] = src[c * 4 + r];
+          }
+        }
+      };
+      auto dot3 = [](const float* a, const float* b) {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      };
+      auto check_pair = [&](const float vp[16], const float v[16]) -> bool {
+        if (std::fabs(v[12]) >= 1e-2f || std::fabs(v[13]) >= 1e-2f || std::fabs(v[14]) >= 1e-2f ||
+            std::fabs(v[15] - 1.0f) >= 1e-2f) {
+          return false;
+        }
+        float max_pos = 0.0f;
+        float max_neg = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+          max_pos = std::max(max_pos, std::fabs(vp[12 + k] - v[8 + k]));
+          max_neg = std::max(max_neg, std::fabs(vp[12 + k] + v[8 + k]));
+        }
+        if (max_pos >= 0.05f && max_neg >= 0.05f) {
+          return false;
+        }
+        const float fx = dot3(&vp[0], &v[0]);
+        const float fy = dot3(&vp[4], &v[4]);
+        return (fx > 0.2f && fy > 0.2f);
+      };
+
+      float v_t[16]{};
+      float vp_t[16]{};
+      transpose4(raw_v, v_t);
+      transpose4(raw_vp, vp_t);
+
+      const float* chosen_vp = nullptr;
+      const float* chosen_v = nullptr;
+      if (check_pair(vp_t, v_t)) {
+        chosen_vp = vp_t;
+        chosen_v = v_t;
+      } else if (check_pair(raw_vp, raw_v)) {
+        chosen_vp = raw_vp;
+        chosen_v = raw_v;
+      }
+
+      if (chosen_vp && chosen_v) {
+        bridge->cpu_cam_seq.fetch_add(1u, std::memory_order_acq_rel);
+        std::memcpy(bridge->cpu_cam_vp, chosen_vp, sizeof(float) * 16u);
+        std::memcpy(bridge->cpu_cam_v, chosen_v, sizeof(float) * 16u);
+        bridge->cpu_cam_valid.store(1u, std::memory_order_release);
+        bridge->cpu_cam_seq.fetch_add(1u, std::memory_order_release);
+      }
+    }
+  }
 }
 
 REX_DETOUR(sub_82716258, rex::u32, (rex::u32 shadow_mgr, rex::u32 cascade_idx)) {
@@ -208,4 +283,68 @@ REX_DETOUR(sub_827119A8, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
     bridge->shadow_caster_culled_calls.fetch_add(1u, std::memory_order_relaxed);
   }
   return res;
+}
+
+REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
+  original(shadow_mgr, mode);
+
+  if (mode == 0xFFFFFFFFu) {
+    return;
+  }
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  if (!frame || !frame->base || !bridge) {
+    return;
+  }
+
+  rex::u8* base = frame->base;
+  // sub_8263EB60() returns 0x82D7F550; sub_82716FE8 adds +16 -> 0x82D7F560.
+  constexpr rex::u32 kGlobalShadowConstBase = 0x82D7F560u;
+
+  float rows[16 * 4];
+  float c73[4];
+  float c74[4];
+  float splits[4];
+  float rects[4 * 4];
+
+  for (rex::u32 i = 0; i < 64u; ++i) {
+    rows[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 16u + i * 4u);
+    if (!std::isfinite(rows[i])) {
+      return;
+    }
+  }
+  for (rex::u32 i = 0; i < 4u; ++i) {
+    c73[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 272u + i * 4u);
+    c74[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 288u + i * 4u);
+    splits[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 320u + i * 4u);
+    if (!std::isfinite(c73[i]) || !std::isfinite(c74[i]) || !std::isfinite(splits[i])) {
+      return;
+    }
+  }
+  if (c74[1] <= 10.0f || splits[1] <= 1.0f || splits[2] <= splits[1]) {
+    return;
+  }
+  for (rex::u32 i = 0; i < 16u; ++i) {
+    rects[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 336u + i * 4u);
+    if (!std::isfinite(rects[i])) {
+      return;
+    }
+  }
+  for (int c = 0; c < 4; ++c) {
+    const float* r = &rects[c * 4];
+    if (r[0] < -0.01f || r[1] < -0.01f || r[2] > 1.01f || r[3] > 1.01f ||
+        (r[2] - r[0]) < 0.20f || (r[3] - r[1]) < 0.20f) {
+      return;
+    }
+  }
+
+  bridge->cpu_csm_seq.fetch_add(1u, std::memory_order_acq_rel);
+  std::memcpy(bridge->cpu_csm_c73, c73, sizeof(c73));
+  std::memcpy(bridge->cpu_csm_c74, c74, sizeof(c74));
+  std::memcpy(bridge->cpu_csm_rows, rows, sizeof(rows));
+  std::memcpy(bridge->cpu_csm_splits, splits, sizeof(splits));
+  std::memcpy(bridge->cpu_csm_rects, rects, sizeof(rects));
+  bridge->cpu_csm_valid.store(1u, std::memory_order_release);
+  bridge->cpu_csm_seq.fetch_add(1u, std::memory_order_release);
 }
