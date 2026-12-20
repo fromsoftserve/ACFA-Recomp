@@ -52,6 +52,16 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "13: RUBICON-AA Split Wipe",
     "14: Volumetric Light Shafts",
     "15: Volumetric Fog Split Wipe",
+    "16: SMAA Edges",
+    "17: SMAA Blend Weights",
+    "18: SMAA Split Wipe",
+};
+
+constexpr std::array<const char*, 4> kSmaaPresetNames = {
+    "Low",
+    "Medium",
+    "High",
+    "Ultra",
 };
 
 constexpr std::array<const char*, 3> kDepthZModeNames = {
@@ -254,6 +264,25 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << '\n';
   out << "disable_zoom_blur=" << bridge.disable_zoom_blur.load(std::memory_order_relaxed) << '\n';
 
+  out << "\n[smaa]\n";
+  out << "smaa_enabled=" << bridge.smaa_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_preset=" << bridge.smaa_preset.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_threshold=" << bridge.smaa_threshold.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_max_search_steps=" << bridge.smaa_max_search_steps.load(std::memory_order_relaxed)
+      << '\n';
+  out << "smaa_max_search_steps_diag="
+      << bridge.smaa_max_search_steps_diag.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_corner_rounding=" << bridge.smaa_corner_rounding.load(std::memory_order_relaxed)
+      << '\n';
+  out << "smaa_local_contrast=" << bridge.smaa_local_contrast.load(std::memory_order_relaxed)
+      << '\n';
+  out << "smaa_predication_enabled="
+      << bridge.smaa_predication_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_pred_threshold=" << bridge.smaa_pred_threshold.load(std::memory_order_relaxed)
+      << '\n';
+  out << "smaa_pred_scale=" << bridge.smaa_pred_scale.load(std::memory_order_relaxed) << '\n';
+  out << "smaa_pred_strength=" << bridge.smaa_pred_strength.load(std::memory_order_relaxed) << '\n';
+
   out << "\n[rubicon_aa]\n";
   out << "rubicon_aa_enabled=" << bridge.rubicon_aa_enabled.load(std::memory_order_relaxed) << '\n';
   out << "rubicon_aa_jitter_enabled="
@@ -454,6 +483,30 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.disable_motion_blur);
     } else if (key == "disable_zoom_blur") {
       ParseAndStoreUint(val, 0u, 1u, bridge.disable_zoom_blur);
+    }
+    // [smaa]
+    else if (key == "smaa_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.smaa_enabled);
+    } else if (key == "smaa_preset") {
+      ParseAndStoreUint(val, 0u, 3u, bridge.smaa_preset);
+    } else if (key == "smaa_threshold") {
+      ParseAndStoreFloat(val, 0.02f, 0.25f, bridge.smaa_threshold);
+    } else if (key == "smaa_max_search_steps") {
+      ParseAndStoreUint(val, 4u, 32u, bridge.smaa_max_search_steps);
+    } else if (key == "smaa_max_search_steps_diag") {
+      ParseAndStoreUint(val, 0u, 20u, bridge.smaa_max_search_steps_diag);
+    } else if (key == "smaa_corner_rounding") {
+      ParseAndStoreUint(val, 0u, 100u, bridge.smaa_corner_rounding);
+    } else if (key == "smaa_local_contrast") {
+      ParseAndStoreFloat(val, 1.0f, 4.0f, bridge.smaa_local_contrast);
+    } else if (key == "smaa_predication_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.smaa_predication_enabled);
+    } else if (key == "smaa_pred_threshold") {
+      ParseAndStoreFloat(val, 0.002f, 0.05f, bridge.smaa_pred_threshold);
+    } else if (key == "smaa_pred_scale") {
+      ParseAndStoreFloat(val, 1.0f, 4.0f, bridge.smaa_pred_scale);
+    } else if (key == "smaa_pred_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.smaa_pred_strength);
     }
     // [rubicon_aa]
     else if (key == "rubicon_aa_enabled") {
@@ -661,6 +714,30 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                    std::memory_order_relaxed);
   bridge.disable_zoom_blur.store(defaults.disable_zoom_blur.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
+  // [smaa]
+  bridge.smaa_enabled.store(defaults.smaa_enabled.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.smaa_preset.store(defaults.smaa_preset.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.smaa_threshold.store(defaults.smaa_threshold.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.smaa_max_search_steps.store(defaults.smaa_max_search_steps.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.smaa_max_search_steps_diag.store(
+      defaults.smaa_max_search_steps_diag.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.smaa_corner_rounding.store(defaults.smaa_corner_rounding.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.smaa_local_contrast.store(defaults.smaa_local_contrast.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.smaa_predication_enabled.store(
+      defaults.smaa_predication_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.smaa_pred_threshold.store(defaults.smaa_pred_threshold.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.smaa_pred_scale.store(defaults.smaa_pred_scale.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.smaa_pred_strength.store(defaults.smaa_pred_strength.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
   // [rubicon_aa]
   bridge.rubicon_aa_enabled.store(defaults.rubicon_aa_enabled.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
@@ -1138,8 +1215,110 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
     ImGui::Separator();
 
+    // SMAA 1x (iryoku v2.8 Morphological AA)
+    if (ImGui::CollapsingHeader("SMAA 1x (Morphological AA)", ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::PushID("smaa");
+      bool smaa_enabled = bridge->smaa_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Enable SMAA 1x (Default Pre-HUD AA)", &smaa_enabled)) {
+        bridge->smaa_enabled.store(smaa_enabled ? 1u : 0u, std::memory_order_relaxed);
+      }
+      int preset = static_cast<int>(bridge->smaa_preset.load(std::memory_order_relaxed));
+      preset = std::clamp(preset, 0, 3);
+      if (ImGui::Combo("Quality Preset", &preset, kSmaaPresetNames.data(),
+                       static_cast<int>(kSmaaPresetNames.size()))) {
+        bridge->smaa_preset.store(static_cast<uint32_t>(preset), std::memory_order_relaxed);
+        if (preset == 0) {
+          bridge->smaa_threshold.store(0.15f, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps.store(4u, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps_diag.store(0u, std::memory_order_relaxed);
+          bridge->smaa_corner_rounding.store(100u, std::memory_order_relaxed);
+          bridge->smaa_local_contrast.store(2.0f, std::memory_order_relaxed);
+        } else if (preset == 1) {
+          bridge->smaa_threshold.store(0.10f, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps.store(8u, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps_diag.store(0u, std::memory_order_relaxed);
+          bridge->smaa_corner_rounding.store(100u, std::memory_order_relaxed);
+          bridge->smaa_local_contrast.store(2.0f, std::memory_order_relaxed);
+        } else if (preset == 2) {
+          bridge->smaa_threshold.store(0.08f, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps.store(16u, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps_diag.store(8u, std::memory_order_relaxed);
+          bridge->smaa_corner_rounding.store(25u, std::memory_order_relaxed);
+          bridge->smaa_local_contrast.store(2.0f, std::memory_order_relaxed);
+        } else {
+          bridge->smaa_threshold.store(0.05f, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps.store(32u, std::memory_order_relaxed);
+          bridge->smaa_max_search_steps_diag.store(16u, std::memory_order_relaxed);
+          bridge->smaa_corner_rounding.store(25u, std::memory_order_relaxed);
+          bridge->smaa_local_contrast.store(2.0f, std::memory_order_relaxed);
+        }
+      }
+      float smaa_thr = bridge->smaa_threshold.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Edge Threshold", &smaa_thr, 0.02f, 0.25f, "%.3f")) {
+        bridge->smaa_threshold.store(smaa_thr, std::memory_order_relaxed);
+      }
+      int smaa_steps =
+          static_cast<int>(bridge->smaa_max_search_steps.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Max Search Steps", &smaa_steps, 4, 32)) {
+        bridge->smaa_max_search_steps.store(static_cast<uint32_t>(smaa_steps),
+                                            std::memory_order_relaxed);
+      }
+      int smaa_diag =
+          static_cast<int>(bridge->smaa_max_search_steps_diag.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Diagonal Search Steps", &smaa_diag, 0, 20)) {
+        bridge->smaa_max_search_steps_diag.store(static_cast<uint32_t>(smaa_diag),
+                                                 std::memory_order_relaxed);
+      }
+      int smaa_corner =
+          static_cast<int>(bridge->smaa_corner_rounding.load(std::memory_order_relaxed));
+      if (ImGui::SliderInt("Corner Rounding", &smaa_corner, 0, 100)) {
+        bridge->smaa_corner_rounding.store(static_cast<uint32_t>(smaa_corner),
+                                           std::memory_order_relaxed);
+      }
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("0 = sharpest corners, 25 = Ultra default, 100 = corner detection off");
+      }
+      float smaa_lca = bridge->smaa_local_contrast.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Local Contrast Adapt.", &smaa_lca, 1.0f, 4.0f, "%.2f")) {
+        bridge->smaa_local_contrast.store(smaa_lca, std::memory_order_relaxed);
+      }
+      bool pred_en = bridge->smaa_predication_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Depth Predication (Seam-Safe Log-Z)", &pred_en)) {
+        bridge->smaa_predication_enabled.store(pred_en ? 1u : 0u, std::memory_order_relaxed);
+      }
+      if (pred_en) {
+        float p_thr = bridge->smaa_pred_threshold.load(std::memory_order_relaxed);
+        if (ImGui::SliderFloat("Pred Threshold", &p_thr, 0.002f, 0.05f, "%.3f")) {
+          bridge->smaa_pred_threshold.store(p_thr, std::memory_order_relaxed);
+        }
+        float p_scale = bridge->smaa_pred_scale.load(std::memory_order_relaxed);
+        if (ImGui::SliderFloat("Pred Scale", &p_scale, 1.0f, 4.0f, "%.2f")) {
+          bridge->smaa_pred_scale.store(p_scale, std::memory_order_relaxed);
+        }
+        float p_str = bridge->smaa_pred_strength.load(std::memory_order_relaxed);
+        if (ImGui::SliderFloat("Pred Strength", &p_str, 0.0f, 1.0f, "%.2f")) {
+          bridge->smaa_pred_strength.store(p_str, std::memory_order_relaxed);
+        }
+      }
+      const bool smaa_applied =
+          bridge->smaa_applied_this_frame.load(std::memory_order_relaxed) != 0;
+      const uint32_t smaa_w = bridge->smaa_width.load(std::memory_order_relaxed);
+      const uint32_t smaa_h = bridge->smaa_height.load(std::memory_order_relaxed);
+      const bool smaa_pred = bridge->smaa_predication_active.load(std::memory_order_relaxed) != 0;
+      if (smaa_applied) {
+        ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                           "SMAA 1x: Applied (%ux%u | Depth Pred: %s)", smaa_w, smaa_h,
+                           smaa_pred ? "On" : "Off");
+      } else {
+        ImGui::TextDisabled("SMAA 1x: Idle");
+      }
+      ImGui::PopID();
+    }
+
+    ImGui::Separator();
+
     // RUBICON-AA (100% Native DLAA)
-    if (ImGui::CollapsingHeader("RUBICON-AA (Native DLAA)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("RUBICON-AA (Native DLAA)")) {
       ImGui::PushID("rubicon_aa");
       bool aa_enabled = bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0;
       if (ImGui::Checkbox("Enable RUBICON-AA (100% Native AA)", &aa_enabled)) {
