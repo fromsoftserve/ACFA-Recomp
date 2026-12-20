@@ -266,7 +266,8 @@ REX_DETOUR(sub_82716258, rex::u32, (rex::u32 shadow_mgr, rex::u32 cascade_idx)) 
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   if (bridge && cascade_idx <= 3u) {
     bridge->shadow_single_cascade_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (bridge->shadow_force_4cascade.load(std::memory_order_relaxed) != 0) {
+    if (cascade_idx == 0u &&
+        bridge->shadow_force_4cascade.load(std::memory_order_relaxed) != 0) {
       return original(shadow_mgr, 4u);
     }
   }
