@@ -228,6 +228,24 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "shadow_darkness_scale=" << bridge.shadow_darkness_scale.load(std::memory_order_relaxed)
       << '\n';
 
+  out << "\n[ggx]\n";
+  out << "ggx_enabled=" << bridge.ggx_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_strength=" << bridge.ggx_strength.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_energy_match=" << bridge.ggx_energy_match.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_width=" << bridge.ggx_width.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_gain=" << bridge.ggx_gain.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_fresnel_strength=" << bridge.ggx_fresnel_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "ggx_max_peak=" << bridge.ggx_max_peak.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_water_enabled=" << bridge.ggx_water_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_env_strength=" << bridge.ggx_env_strength.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_env_energy_comp=" << bridge.ggx_env_energy_comp.load(std::memory_order_relaxed)
+      << '\n';
+  out << "ggx_diffuse_strength=" << bridge.ggx_diffuse_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "ggx_diffuse_retro=" << bridge.ggx_diffuse_retro.load(std::memory_order_relaxed) << '\n';
+  out << "ggx_diffuse_multi=" << bridge.ggx_diffuse_multi.load(std::memory_order_relaxed) << '\n';
+
   out << "\n[debug]\n";
   out << "depth_reversed_mode=" << bridge.depth_reversed_mode.load(std::memory_order_relaxed)
       << '\n';
@@ -351,6 +369,34 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     } else if (key == "shadow_darkness_scale") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_darkness_scale);
     }
+    // [ggx]
+    else if (key == "ggx_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.ggx_enabled);
+    } else if (key == "ggx_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_strength);
+    } else if (key == "ggx_energy_match") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_energy_match);
+    } else if (key == "ggx_width") {
+      ParseAndStoreFloat(val, 0.25f, 4.0f, bridge.ggx_width);
+    } else if (key == "ggx_gain") {
+      ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.ggx_gain);
+    } else if (key == "ggx_fresnel_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_fresnel_strength);
+    } else if (key == "ggx_max_peak") {
+      ParseAndStoreFloat(val, 2.0f, 60.0f, bridge.ggx_max_peak);
+    } else if (key == "ggx_water_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.ggx_water_enabled);
+    } else if (key == "ggx_env_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_env_strength);
+    } else if (key == "ggx_env_energy_comp") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_env_energy_comp);
+    } else if (key == "ggx_diffuse_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_diffuse_strength);
+    } else if (key == "ggx_diffuse_retro") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_diffuse_retro);
+    } else if (key == "ggx_diffuse_multi") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_diffuse_multi);
+    }
     // [debug]
     else if (key == "depth_reversed_mode") {
       ParseAndStoreUint(val, 0u, 2u, bridge.depth_reversed_mode);
@@ -461,6 +507,33 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                  std::memory_order_relaxed);
   bridge.shadow_darkness_scale.store(
       defaults.shadow_darkness_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [ggx]
+  bridge.ggx_enabled.store(defaults.ggx_enabled.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.ggx_strength.store(defaults.ggx_strength.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.ggx_energy_match.store(defaults.ggx_energy_match.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.ggx_width.store(defaults.ggx_width.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+  bridge.ggx_gain.store(defaults.ggx_gain.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  bridge.ggx_fresnel_strength.store(defaults.ggx_fresnel_strength.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.ggx_max_peak.store(defaults.ggx_max_peak.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.ggx_water_enabled.store(defaults.ggx_water_enabled.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.ggx_env_strength.store(defaults.ggx_env_strength.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.ggx_env_energy_comp.store(defaults.ggx_env_energy_comp.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.ggx_diffuse_strength.store(defaults.ggx_diffuse_strength.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.ggx_diffuse_retro.store(defaults.ggx_diffuse_retro.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.ggx_diffuse_multi.store(defaults.ggx_diffuse_multi.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
   // [debug]
   bridge.depth_reversed_mode.store(defaults.depth_reversed_mode.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
@@ -952,6 +1025,78 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       ImGui::Text("Scene Color: 0x%08X %ux%u fmt %u", color_addr, color_w, color_h, color_fmt);
       ImGui::Text("Shadow 0: 0x%08X %ux%u", s0_addr, s0_w, s0_h);
       ImGui::Text("Shadow 1: 0x%08X %ux%u", s1_addr, s1_w, s1_h);
+    }
+
+    if (ImGui::CollapsingHeader("GGX BRDF (Direct + Env + Diffuse)",
+                                ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::PushID("ggx_section");
+      bool ggx_enabled = bridge->ggx_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Enable GGX BRDF", &ggx_enabled)) {
+        bridge->ggx_enabled.store(ggx_enabled ? 1u : 0u, std::memory_order_relaxed);
+      }
+      const uint32_t ggx_shaders =
+          bridge->ggx_shaders_patched.load(std::memory_order_relaxed);
+      const uint32_t ggx_env_shaders =
+          bridge->ggx_env_shaders_patched.load(std::memory_order_relaxed);
+      const uint32_t ggx_lobes = bridge->ggx_lobes_patched.load(std::memory_order_relaxed);
+      const uint32_t ggx_diff_lobes =
+          bridge->ggx_diffuse_lobes_patched.load(std::memory_order_relaxed);
+      ImGui::TextDisabled("Patched Shaders: %u (Env: %u) | Spec Lobes: %u | Diff Lobes: %u",
+                          ggx_shaders, ggx_env_shaders, ggx_lobes, ggx_diff_lobes);
+
+      float ggx_str = bridge->ggx_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Strength", &ggx_str, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_strength.store(ggx_str, std::memory_order_relaxed);
+      }
+      float ggx_em = bridge->ggx_energy_match.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Energy Match", &ggx_em, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_energy_match.store(ggx_em, std::memory_order_relaxed);
+      }
+      float ggx_w = bridge->ggx_width.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Lobe Width", &ggx_w, 0.25f, 4.0f, "%.2f")) {
+        bridge->ggx_width.store(ggx_w, std::memory_order_relaxed);
+      }
+      float ggx_g = bridge->ggx_gain.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Spec Gain", &ggx_g, 0.0f, 4.0f, "%.2f")) {
+        bridge->ggx_gain.store(ggx_g, std::memory_order_relaxed);
+      }
+      float ggx_f = bridge->ggx_fresnel_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Fresnel Strength", &ggx_f, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_fresnel_strength.store(ggx_f, std::memory_order_relaxed);
+      }
+      float ggx_cap = bridge->ggx_max_peak.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("HDR Peak Cap", &ggx_cap, 4.0f, 48.0f, "%.1f")) {
+        bridge->ggx_max_peak.store(ggx_cap, std::memory_order_relaxed);
+      }
+      bool ggx_water = bridge->ggx_water_enabled.load(std::memory_order_relaxed) != 0;
+      if (ImGui::Checkbox("Apply to Water", &ggx_water)) {
+        bridge->ggx_water_enabled.store(ggx_water ? 1u : 0u, std::memory_order_relaxed);
+      }
+
+      ImGui::Separator();
+      float ggx_env_str = bridge->ggx_env_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Env Split-Sum Strength", &ggx_env_str, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_env_strength.store(ggx_env_str, std::memory_order_relaxed);
+      }
+      float ggx_env_ec = bridge->ggx_env_energy_comp.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Env Energy Comp", &ggx_env_ec, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_env_energy_comp.store(ggx_env_ec, std::memory_order_relaxed);
+      }
+
+      ImGui::Separator();
+      float ggx_diff_str = bridge->ggx_diffuse_strength.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Hammon Diffuse Strength", &ggx_diff_str, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_diffuse_strength.store(ggx_diff_str, std::memory_order_relaxed);
+      }
+      float ggx_diff_retro = bridge->ggx_diffuse_retro.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Diffuse Retroreflection", &ggx_diff_retro, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_diffuse_retro.store(ggx_diff_retro, std::memory_order_relaxed);
+      }
+      float ggx_diff_multi = bridge->ggx_diffuse_multi.load(std::memory_order_relaxed);
+      if (ImGui::SliderFloat("Diffuse Multi-Scatter", &ggx_diff_multi, 0.0f, 1.0f, "%.2f")) {
+        bridge->ggx_diffuse_multi.store(ggx_diff_multi, std::memory_order_relaxed);
+      }
+      ImGui::PopID();
     }
 
     ImGui::End();
