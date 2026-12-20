@@ -10,10 +10,16 @@
 # vsync = true
 # # Frame rate limit (0.0 = unlimited)
 # frame_limit = 0.0
-# # Internal horizontal resolution scale multiplier
+# # Internal horizontal resolution scale numerator (1..8)
 # resolution_scale_x = 2
-# # Internal vertical resolution scale multiplier
+# # Internal vertical resolution scale numerator (1..8)
 # resolution_scale_y = 2
+# # Internal horizontal resolution scale denominator (1, 2, or 4)
+# # Presets: 720p (1/1 x 1/1), Steam Deck 1280x800 (1/1 x 5/4 + [ui] resolution="1280x800" + [gpu.xenos] present_aspect="16:10"),
+# #          900p (5/4 x 5/4), 1080p (3/2 x 3/2), 1440p (2/1 x 2/1), 2160p (3/1 x 3/1)
+# resolution_scale_x_denom = 1
+# # Internal vertical resolution scale denominator (1, 2, or 4)
+# resolution_scale_y_denom = 1
 # # Anisotropic filtering override
 # anisotropic_override = 5  # 5 = 16x AF (Range -1..5)
 

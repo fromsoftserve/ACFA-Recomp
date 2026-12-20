@@ -1,0 +1,881 @@
+#include "config_io.h"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace acfa_launcher {
+namespace {
+
+std::string Trim(std::string_view sv) {
+  std::size_t start = 0;
+  while (start < sv.size() &&
+         std::isspace(static_cast<unsigned char>(sv[start]))) {
+    ++start;
+  }
+  std::size_t end = sv.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(sv[end - 1]))) {
+    --end;
+  }
+  return std::string(sv.substr(start, end - start));
+}
+
+std::string ToLowerAscii(std::string_view sv) {
+  std::string out(sv);
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return out;
+}
+
+std::string NormalizeForwardSlashes(std::string value) {
+  std::replace(value.begin(), value.end(), '\\', '/');
+  return value;
+}
+
+std::string EscapeTomlString(const std::string& value) {
+  std::string out;
+  out.reserve(value.size() + 4);
+  for (char c : value) {
+    switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out += c;
+        break;
+    }
+  }
+  return out;
+}
+
+std::string UnescapeTomlBasicString(std::string_view inner) {
+  std::string out;
+  out.reserve(inner.size());
+  for (std::size_t i = 0; i < inner.size(); ++i) {
+    if (inner[i] == '\\' && i + 1 < inner.size()) {
+      const char next = inner[++i];
+      switch (next) {
+        case '\\':
+          out += '\\';
+          break;
+        case '"':
+          out += '"';
+          break;
+        case 'n':
+          out += '\n';
+          break;
+        case 'r':
+          out += '\r';
+          break;
+        case 't':
+          out += '\t';
+          break;
+        default:
+          out += next;
+          break;
+      }
+    } else {
+      out += inner[i];
+    }
+  }
+  return out;
+}
+
+// Strips an inline TOML comment outside of quotes.
+std::pair<std::string, std::string> SplitInlineComment(std::string_view line) {
+  bool in_double = false;
+  bool in_single = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (in_double) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_double = false;
+      }
+    } else if (in_single) {
+      if (c == '\'') {
+        in_single = false;
+      }
+    } else {
+      if (c == '"') {
+        in_double = true;
+      } else if (c == '\'') {
+        in_single = true;
+      } else if (c == '#') {
+        return {std::string(line.substr(0, i)), std::string(line.substr(i))};
+      }
+    }
+  }
+  return {std::string(line), {}};
+}
+
+std::optional<std::string> ParseSectionHeader(std::string_view line) {
+  const auto [code, comment] = SplitInlineComment(line);
+  (void)comment;
+  const std::string trimmed = Trim(code);
+  if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+    return Trim(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<std::string, std::string>> ParseKeyValue(
+    std::string_view line) {
+  const auto [code, comment] = SplitInlineComment(line);
+  (void)comment;
+  const std::string trimmed = Trim(code);
+  if (trimmed.empty() || trimmed.front() == '[') {
+    return std::nullopt;
+  }
+  const std::size_t eq_pos = trimmed.find('=');
+  if (eq_pos == std::string::npos) {
+    return std::nullopt;
+  }
+  const std::string key = Trim(std::string_view(trimmed).substr(0, eq_pos));
+  const std::string val = Trim(std::string_view(trimmed).substr(eq_pos + 1));
+  if (key.empty()) {
+    return std::nullopt;
+  }
+  return std::make_pair(key, val);
+}
+
+std::optional<std::string> ParseIniSectionHeader(std::string_view line) {
+  const std::string trimmed = Trim(line);
+  if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';') {
+    return std::nullopt;
+  }
+  if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+    return Trim(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<std::string, std::string>> ParseIniKeyValue(
+    std::string_view line) {
+  const std::string trimmed = Trim(line);
+  if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';' ||
+      trimmed.front() == '[') {
+    return std::nullopt;
+  }
+  const std::size_t eq_pos = trimmed.find('=');
+  if (eq_pos == std::string::npos) {
+    return std::nullopt;
+  }
+  const std::string key = Trim(std::string_view(trimmed).substr(0, eq_pos));
+  const std::string val = Trim(std::string_view(trimmed).substr(eq_pos + 1));
+  if (key.empty()) {
+    return std::nullopt;
+  }
+  return std::make_pair(key, val);
+}
+
+std::string ParseTomlStringValue(const std::string& raw) {
+  const std::string trimmed = Trim(raw);
+  if (trimmed.size() >= 2 && trimmed.front() == '"' && trimmed.back() == '"') {
+    return UnescapeTomlBasicString(
+        std::string_view(trimmed).substr(1, trimmed.size() - 2));
+  }
+  if (trimmed.size() >= 2 && trimmed.front() == '\'' && trimmed.back() == '\'') {
+    return trimmed.substr(1, trimmed.size() - 2);
+  }
+  return trimmed;
+}
+
+std::optional<bool> ParseBool(const std::string& raw) {
+  const std::string lower = ToLowerAscii(Trim(raw));
+  if (lower == "true" || lower == "1") {
+    return true;
+  }
+  if (lower == "false" || lower == "0") {
+    return false;
+  }
+  return std::nullopt;
+}
+
+std::optional<int> ParseInt(const std::string& raw) {
+  const std::string trimmed = Trim(raw);
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  try {
+    std::size_t idx = 0;
+    const int v = std::stoi(trimmed, &idx, 10);
+    if (idx == trimmed.size()) {
+      return v;
+    }
+  } catch (...) {
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> ReadFileLines(const std::filesystem::path& path,
+                                       bool* out_exists) {
+  std::vector<std::string> lines;
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    if (out_exists) {
+      *out_exists = false;
+    }
+    return lines;
+  }
+  if (out_exists) {
+    *out_exists = true;
+  }
+
+  std::string content((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  // Strip UTF-8 BOM if present.
+  if (content.size() >= 3 &&
+      static_cast<unsigned char>(content[0]) == 0xEF &&
+      static_cast<unsigned char>(content[1]) == 0xBB &&
+      static_cast<unsigned char>(content[2]) == 0xBF) {
+    content.erase(0, 3);
+  }
+
+  std::size_t pos = 0;
+  while (pos < content.size()) {
+    std::size_t nl = content.find('\n', pos);
+    if (nl == std::string::npos) {
+      std::string line = content.substr(pos);
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      lines.push_back(std::move(line));
+      break;
+    }
+    std::string line = content.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    lines.push_back(std::move(line));
+    pos = nl + 1;
+  }
+  return lines;
+}
+
+ConfigIoResult WriteFileUtf8(const std::filesystem::path& path,
+                             const std::string& content) {
+  std::error_code ec;
+  const auto parent = path.parent_path();
+  if (!parent.empty()) {
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      return {false, "Failed to create directory: " + ec.message()};
+    }
+  }
+
+  // Atomic-ish write via sibling temp file, falling back to direct write.
+  auto tmp_path = path;
+  tmp_path += L".tmp";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      return {false, "Failed to open temporary file for writing."};
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp_path, ec);
+      return {false, "Failed to write configuration data."};
+    }
+  }
+
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    ec.clear();
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+      std::filesystem::remove(tmp_path, rm_ec);
+      std::ofstream direct(path, std::ios::binary | std::ios::trunc);
+      if (!direct.is_open()) {
+        return {false, "Failed to replace config file: " + ec.message()};
+      }
+      direct.write(content.data(), static_cast<std::streamsize>(content.size()));
+      if (!direct.good()) {
+        return {false, "Failed to write config file directly."};
+      }
+    }
+  }
+
+  return {true, {}};
+}
+
+using TomlMap = std::map<std::string, std::map<std::string, std::string>>;
+using IniMap = std::map<std::string, std::string>;
+
+TomlMap ParseTomlFile(const std::filesystem::path& path) {
+  TomlMap result;
+  bool exists = false;
+  const auto lines = ReadFileLines(path, &exists);
+  if (!exists) {
+    return result;
+  }
+
+  std::string current_section;
+  for (const auto& line : lines) {
+    if (const auto section = ParseSectionHeader(line)) {
+      current_section = *section;
+      continue;
+    }
+    if (const auto kv = ParseKeyValue(line)) {
+      result[current_section][kv->first] = kv->second;
+    }
+  }
+  return result;
+}
+
+IniMap ParseIniFlat(const std::filesystem::path& path) {
+  IniMap result;
+  bool exists = false;
+  const auto lines = ReadFileLines(path, &exists);
+  if (!exists) {
+    return result;
+  }
+  for (const auto& line : lines) {
+    if (const auto kv = ParseIniKeyValue(line)) {
+      result[kv->first] = kv->second;
+    }
+  }
+  return result;
+}
+
+struct SectionUpdate {
+  std::string section;
+  std::vector<std::pair<std::string, std::string>> entries;
+};
+
+void ApplySectionUpdates(std::vector<std::string>& lines,
+                         const std::vector<SectionUpdate>& updates) {
+  for (const auto& sec_update : updates) {
+    std::map<std::string, bool> updated;
+    for (const auto& [key, val] : sec_update.entries) {
+      updated[key] = false;
+    }
+
+    int section_header_idx = -1;
+    int section_end_idx = static_cast<int>(lines.size());
+    std::string current_section;
+
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+      if (const auto header =
+              ParseSectionHeader(lines[static_cast<std::size_t>(i)])) {
+        if (section_header_idx >= 0) {
+          section_end_idx = i;
+          break;
+        }
+        current_section = *header;
+        if (current_section == sec_update.section) {
+          section_header_idx = i;
+        }
+        continue;
+      }
+
+      if (section_header_idx >= 0) {
+        if (const auto kv =
+                ParseKeyValue(lines[static_cast<std::size_t>(i)])) {
+          for (const auto& [key, formatted_val] : sec_update.entries) {
+            if (kv->first == key) {
+              const auto [code, comment] =
+                  SplitInlineComment(lines[static_cast<std::size_t>(i)]);
+              (void)code;
+              std::string replacement = key + " = " + formatted_val;
+              if (!comment.empty()) {
+                replacement += "  " + comment;
+              }
+              lines[static_cast<std::size_t>(i)] = std::move(replacement);
+              updated[key] = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<std::string> missing_lines;
+    for (const auto& [key, formatted_val] : sec_update.entries) {
+      if (!updated[key]) {
+        missing_lines.push_back(key + " = " + formatted_val);
+      }
+    }
+
+    if (missing_lines.empty()) {
+      continue;
+    }
+
+    if (section_header_idx >= 0) {
+      int insert_at = section_end_idx;
+      while (insert_at > section_header_idx + 1 &&
+             Trim(lines[static_cast<std::size_t>(insert_at - 1)]).empty()) {
+        --insert_at;
+      }
+      lines.insert(lines.begin() + insert_at, missing_lines.begin(),
+                   missing_lines.end());
+    } else {
+      if (!lines.empty() && !Trim(lines.back()).empty()) {
+        lines.emplace_back("");
+      }
+      lines.push_back("[" + sec_update.section + "]");
+      for (auto& ml : missing_lines) {
+        lines.push_back(std::move(ml));
+      }
+    }
+  }
+}
+
+// Updates INI keys flat in-place if they already exist anywhere in the file
+// (avoiding duplicates across sections), otherwise inserts missing keys under
+// their canonical [section] with no spaces around '='.
+void ApplyIniUpdates(std::vector<std::string>& lines,
+                     const std::vector<SectionUpdate>& updates) {
+  std::map<std::string, std::string> desired_values;
+  std::map<std::string, bool> updated;
+  for (const auto& sec_update : updates) {
+    for (const auto& [key, val] : sec_update.entries) {
+      desired_values[key] = val;
+      updated[key] = false;
+    }
+  }
+
+  // Pass 1: Update any existing occurrences anywhere in the file.
+  for (auto& line : lines) {
+    if (const auto kv = ParseIniKeyValue(line)) {
+      const auto it = desired_values.find(kv->first);
+      if (it != desired_values.end()) {
+        line = it->first + "=" + it->second;
+        updated[it->first] = true;
+      }
+    }
+  }
+
+  // Pass 2: Insert any keys not yet present into their canonical section.
+  for (const auto& sec_update : updates) {
+    std::vector<std::string> missing_lines;
+    for (const auto& [key, val] : sec_update.entries) {
+      if (!updated[key]) {
+        missing_lines.push_back(key + "=" + val);
+      }
+    }
+    if (missing_lines.empty()) {
+      continue;
+    }
+
+    int section_header_idx = -1;
+    int section_end_idx = static_cast<int>(lines.size());
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+      if (const auto header =
+              ParseIniSectionHeader(lines[static_cast<std::size_t>(i)])) {
+        if (section_header_idx >= 0) {
+          section_end_idx = i;
+          break;
+        }
+        if (*header == sec_update.section) {
+          section_header_idx = i;
+        }
+      }
+    }
+
+    if (section_header_idx >= 0) {
+      int insert_at = section_end_idx;
+      while (insert_at > section_header_idx + 1 &&
+             Trim(lines[static_cast<std::size_t>(insert_at - 1)]).empty()) {
+        --insert_at;
+      }
+      lines.insert(lines.begin() + insert_at, missing_lines.begin(),
+                   missing_lines.end());
+    } else {
+      if (!lines.empty() && !Trim(lines.back()).empty()) {
+        lines.emplace_back("");
+      }
+      lines.push_back("[" + sec_update.section + "]");
+      for (auto& ml : missing_lines) {
+        lines.push_back(std::move(ml));
+      }
+    }
+  }
+}
+
+ResolutionScale DecodeResolutionScale(int x_num, int x_denom, int y_num, int y_denom,
+                                      const std::string& present_aspect,
+                                      const std::string& ui_resolution) {
+  if (x_denom <= 0) {
+    x_denom = 1;
+  }
+  if (y_denom <= 0) {
+    y_denom = 1;
+  }
+  if (x_num == 1 && x_denom == 1 && y_num == 5 && y_denom == 4) {
+    return ResolutionScale::k800p_SteamDeck;
+  }
+  if (x_num == 1 && x_denom == 1 && y_num == 1 && y_denom == 1 &&
+      (present_aspect == "16:10" || ui_resolution == "1280x800")) {
+    return ResolutionScale::k800p_SteamDeck;
+  }
+  if (x_num == 5 && x_denom == 4 && y_num == 5 && y_denom == 4) {
+    return ResolutionScale::k900p_1_25x;
+  }
+  if (x_num == 3 && x_denom == 2 && y_num == 3 && y_denom == 2) {
+    return ResolutionScale::k1080p_1_5x;
+  }
+  if (x_num <= x_denom) {
+    return ResolutionScale::k720p_1x;
+  }
+  if (x_num == 2 * x_denom) {
+    return ResolutionScale::k1440p_2x;
+  }
+  return ResolutionScale::k2160p_3x;
+}
+
+void EncodeResolutionScale(ResolutionScale scale, int& x_num, int& x_denom, int& y_num, int& y_denom,
+                           std::string& present_aspect, std::string& ui_resolution) {
+  present_aspect.clear();
+  ui_resolution.clear();
+  switch (scale) {
+    case ResolutionScale::k720p_1x:
+      x_num = 1;
+      x_denom = 1;
+      y_num = 1;
+      y_denom = 1;
+      break;
+    case ResolutionScale::k800p_SteamDeck:
+      x_num = 1;
+      x_denom = 1;
+      y_num = 5;
+      y_denom = 4;
+      present_aspect = "16:10";
+      ui_resolution = "1280x800";
+      break;
+    case ResolutionScale::k900p_1_25x:
+      x_num = 5;
+      x_denom = 4;
+      y_num = 5;
+      y_denom = 4;
+      break;
+    case ResolutionScale::k1080p_1_5x:
+      x_num = 3;
+      x_denom = 2;
+      y_num = 3;
+      y_denom = 2;
+      break;
+    case ResolutionScale::k1440p_2x:
+      x_num = 2;
+      x_denom = 1;
+      y_num = 2;
+      y_denom = 1;
+      break;
+    case ResolutionScale::k2160p_3x:
+      x_num = 3;
+      x_denom = 1;
+      y_num = 3;
+      y_denom = 1;
+      break;
+  }
+}
+
+}  // namespace
+
+std::string AaModeToSwapPostEffect(AaMode mode) {
+  switch (mode) {
+    case AaMode::kFxaa:
+      return "fxaa";
+    case AaMode::kMsaaOriginal:
+    case AaMode::kSmaa:
+    default:
+      return "none";
+  }
+}
+
+AnisoMode IntToAnisoMode(int value) {
+  switch (value) {
+    case 0:
+      return AnisoMode::kOff;
+    case 3:
+      return AnisoMode::k4x;
+    case 4:
+    case 8:
+      return AnisoMode::k8x;
+    case 5:
+    case 16:
+      return AnisoMode::k16x;
+    default:
+      return AnisoMode::k16x;
+  }
+}
+
+LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
+                              const std::filesystem::path& f6_settings_ini_path) {
+  LauncherSettings settings;
+
+  // 1. Read acfa.toml
+  std::string swap_post_effect;
+  std::string present_aspect;
+  std::string ui_resolution;
+  int res_x_num = 2;
+  int res_x_denom = 1;
+  int res_y_num = 2;
+  int res_y_denom = 1;
+  bool has_res = false;
+  const TomlMap acfa = ParseTomlFile(acfa_toml_path);
+  if (const auto sec = acfa.find("title"); sec != acfa.end()) {
+    if (const auto it = sec->second.find("game_root"); it != sec->second.end()) {
+      settings.game_root =
+          NormalizeForwardSlashes(ParseTomlStringValue(it->second));
+    }
+  }
+  if (const auto sec = acfa.find("gpu"); sec != acfa.end()) {
+    if (const auto it = sec->second.find("vsync"); it != sec->second.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        settings.vsync = *b;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_x");
+        it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_x_num = *v;
+        has_res = true;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_y");
+        it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_y_num = *v;
+        has_res = true;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_x_denom");
+        it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_x_denom = *v;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_y_denom");
+        it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_y_denom = *v;
+      }
+    }
+    if (const auto it = sec->second.find("anisotropic_override");
+        it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        settings.aniso_mode = IntToAnisoMode(*v);
+      }
+    }
+  }
+  if (const auto sec = acfa.find("gpu.xenos"); sec != acfa.end()) {
+    if (const auto it = sec->second.find("swap_post_effect");
+        it != sec->second.end()) {
+      swap_post_effect =
+          ToLowerAscii(Trim(ParseTomlStringValue(it->second)));
+    }
+    if (const auto it = sec->second.find("present_aspect");
+        it != sec->second.end()) {
+      present_aspect = Trim(ParseTomlStringValue(it->second));
+    }
+  }
+  if (const auto sec = acfa.find("ui"); sec != acfa.end()) {
+    if (const auto it = sec->second.find("resolution");
+        it != sec->second.end()) {
+      ui_resolution = Trim(ParseTomlStringValue(it->second));
+    }
+  }
+  if (has_res) {
+    settings.resolution_scale = DecodeResolutionScale(
+        res_x_num, res_x_denom, res_y_num, res_y_denom, present_aspect, ui_resolution);
+  }
+
+  // 2. Read acfa_f6_settings.ini (flat key=value across all sections).
+  const IniMap ini = ParseIniFlat(f6_settings_ini_path);
+
+  if (const auto it = ini.find("gtao_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.ao_mode = *b ? AoMode::kBitmaskGtao : AoMode::kOriginal;
+    }
+  }
+
+  if (const auto it = ini.find("shadow_pcss_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.nvidia_pcss = *b;
+    }
+  }
+
+  if (const auto it = ini.find("volfog_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.volumetric_fog = *b;
+    }
+  }
+
+  if (const auto it = ini.find("shadow_resolution_scale"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.shadow_resolution =
+          (*v >= 2) ? ShadowResolution::k2x3840
+                    : ShadowResolution::kOriginal1920;
+    }
+  }
+
+  if (const auto it = ini.find("disable_dof"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.depth_of_field = !(*b);
+    }
+  }
+
+  if (const auto it = ini.find("ggx_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.shading_model =
+          *b ? ShadingModel::kGgx : ShadingModel::kOriginalPhong;
+    }
+  }
+
+  // AA precedence: INI smaa_enabled=1 -> kSmaa; else TOML swap_post_effect
+  // "fxaa"|"fxaa_extreme" -> kFxaa; else kMsaaOriginal.
+  bool smaa_enabled = false;
+  if (const auto it = ini.find("smaa_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      smaa_enabled = *b;
+    }
+  }
+  if (smaa_enabled) {
+    settings.aa_mode = AaMode::kSmaa;
+  } else if (swap_post_effect == "fxaa" || swap_post_effect == "fxaa_extreme") {
+    settings.aa_mode = AaMode::kFxaa;
+  } else {
+    settings.aa_mode = AaMode::kMsaaOriginal;
+  }
+
+  return settings;
+}
+
+ConfigIoResult SaveSettings(const LauncherSettings& settings,
+                            const std::filesystem::path& acfa_toml_path,
+                            const std::filesystem::path& f6_settings_ini_path) {
+  // 1. Update acfa.toml in-place preserving unrelated keys & comments.
+  bool toml_exists = false;
+  auto toml_lines = ReadFileLines(acfa_toml_path, &toml_exists);
+
+  int res_x_num = 2;
+  int res_x_denom = 1;
+  int res_y_num = 2;
+  int res_y_denom = 1;
+  std::string present_aspect;
+  std::string ui_resolution;
+  EncodeResolutionScale(settings.resolution_scale, res_x_num, res_x_denom, res_y_num, res_y_denom,
+                        present_aspect, ui_resolution);
+  const int aniso_int = static_cast<int>(settings.aniso_mode);
+  const std::string normalized_game_root =
+      NormalizeForwardSlashes(settings.game_root);
+
+  std::vector<SectionUpdate> toml_updates;
+  if (!normalized_game_root.empty()) {
+    toml_updates.push_back(
+        {"title",
+          {{"game_root", "\"" + EscapeTomlString(normalized_game_root) + "\""}}});
+  } else {
+    toml_updates.push_back({"title", {{"game_root", "\"\""}}});
+  }
+  toml_updates.push_back({
+      "gpu",
+      {
+          {"vsync", settings.vsync ? "true" : "false"},
+          {"resolution_scale_x", std::to_string(res_x_num)},
+          {"resolution_scale_y", std::to_string(res_y_num)},
+          {"resolution_scale_x_denom", std::to_string(res_x_denom)},
+          {"resolution_scale_y_denom", std::to_string(res_y_denom)},
+          {"anisotropic_override", std::to_string(aniso_int)},
+      },
+  });
+  toml_updates.push_back({
+      "gpu.xenos",
+      {
+          {"native_2x_msaa", "true"},
+          {"swap_post_effect",
+           "\"" + AaModeToSwapPostEffect(settings.aa_mode) + "\""},
+          {"present_aspect", "\"" + EscapeTomlString(present_aspect) + "\""},
+      },
+  });
+  toml_updates.push_back({
+      "ui",
+      {
+          {"resolution", "\"" + EscapeTomlString(ui_resolution) + "\""},
+      },
+  });
+
+  ApplySectionUpdates(toml_lines, toml_updates);
+
+  std::ostringstream acfa_out;
+  for (const auto& line : toml_lines) {
+    acfa_out << line << '\n';
+  }
+  if (const auto res = WriteFileUtf8(acfa_toml_path, acfa_out.str()); !res.ok) {
+    return res;
+  }
+
+  // 2. Update acfa_f6_settings.ini in-place preserving unrelated keys & comments.
+  bool ini_exists = false;
+  auto ini_lines = ReadFileLines(f6_settings_ini_path, &ini_exists);
+  if (!ini_exists) {
+    ini_lines.push_back("# Armored Core: For Answer - F6 Graphics Settings");
+    ini_lines.push_back("# Managed by acfa_launcher.exe and F6 overlay.");
+  }
+
+  const bool is_2x_shadow =
+      settings.shadow_resolution == ShadowResolution::k2x3840;
+  const int shadow_res_scale = is_2x_shadow ? 2 : 1;
+  const int shadow_pcf_sync = is_2x_shadow ? 1 : 0;
+
+  std::vector<SectionUpdate> ini_updates = {
+      {"gtao",
+       {{"gtao_enabled",
+         settings.ao_mode == AoMode::kBitmaskGtao ? "1" : "0"}}},
+      {"shadows",
+       {
+           {"shadow_resolution_scale", std::to_string(shadow_res_scale)},
+           {"shadow_pcf_sync_grid", std::to_string(shadow_pcf_sync)},
+           {"shadow_pcss_enabled", settings.nvidia_pcss ? "1" : "0"},
+       }},
+      {"volumetric_fog",
+       {{"volfog_enabled", settings.volumetric_fog ? "1" : "0"}}},
+      {"motion_blur",
+       {{"disable_dof", settings.depth_of_field ? "0" : "1"}}},
+      {"smaa",
+       {{"smaa_enabled", settings.aa_mode == AaMode::kSmaa ? "1" : "0"}}},
+      {"ggx",
+       {{"ggx_enabled",
+         settings.shading_model == ShadingModel::kGgx ? "1" : "0"}}},
+  };
+
+  ApplyIniUpdates(ini_lines, ini_updates);
+
+  std::ostringstream ini_out;
+  for (const auto& line : ini_lines) {
+    ini_out << line << '\n';
+  }
+  return WriteFileUtf8(f6_settings_ini_path, ini_out.str());
+}
+
+}  // namespace acfa_launcher
