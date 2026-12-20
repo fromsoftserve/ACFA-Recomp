@@ -21,6 +21,7 @@
 #include "config_io.h"
 #include "extractor.h"
 #include "game_validator.h"
+#include "gpu_probe.h"
 #include "paths.h"
 
 namespace acfa_launcher {
@@ -66,6 +67,7 @@ class LauncherWindow {
 
   void RefreshValidation();
   void RefreshExtractButtonState();
+  void UpdateFooterSummary();
   void SetBusyState(bool busy);
   void SetStatusText(const std::wstring& title, const std::wstring& detail, COLORREF dot_color);
   void InvalidateCard1Status();
@@ -141,6 +143,7 @@ class LauncherWindow {
   // State
   ResolvedPaths paths_;
   LauncherSettings settings_;
+  GpuAdapterInfo gpu_info_;
   ValidationResult validation_;
   IsoExtractor extractor_;
   bool updating_path_text_ = false;

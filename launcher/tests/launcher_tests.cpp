@@ -1,5 +1,6 @@
 #include "config_io.h"
 #include "game_validator.h"
+#include "gpu_probe.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -359,6 +360,129 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   test_preset(acfa_launcher::ResolutionScale::k720p_1x, "720p", "1", "1", "1", "1", "", "");
 }
 
+void TestSsaaEffectiveResolutionAndRoundTrip(const std::filesystem::path& temp_dir) {
+  using acfa_launcher::AaMode;
+  using acfa_launcher::ComputeEffectiveResolution;
+  using acfa_launcher::RecommendAutoSsaaStep;
+  using acfa_launcher::ResolutionScale;
+
+  // 1440p base
+  {
+    const auto r125 = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kSsaa125x);
+    Expect(r125.x_num == 5 && r125.x_denom == 2 && r125.width == 3200 && r125.height == 1800 && !r125.clamped,
+           "1440p + SSAA 1.25x -> 5/2 (3200x1800)");
+    const auto r150 = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kSsaa150x);
+    Expect(r150.x_num == 3 && r150.x_denom == 1 && r150.width == 3840 && r150.height == 2160 && !r150.clamped,
+           "1440p + SSAA 1.5x -> 3/1 (3840x2160)");
+    const auto r200 = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kSsaa200x);
+    Expect(r200.x_num == 4 && r200.x_denom == 1 && r200.width == 5120 && r200.height == 2880 && !r200.clamped,
+           "1440p + SSAA 2x -> 4/1 (5120x2880)");
+  }
+
+  // 1080p base
+  {
+    const auto r125 = ComputeEffectiveResolution(ResolutionScale::k1080p_1_5x, AaMode::kSsaa125x);
+    Expect(r125.x_num == 2 && r125.x_denom == 1 && r125.width == 2560 && r125.height == 1440,
+           "1080p + SSAA 1.25x -> 2/1 (2560x1440)");
+    const auto r150 = ComputeEffectiveResolution(ResolutionScale::k1080p_1_5x, AaMode::kSsaa150x);
+    Expect(r150.x_num == 9 && r150.x_denom == 4 && r150.width == 2880 && r150.height == 1620,
+           "1080p + SSAA 1.5x -> 9/4 (2880x1620)");
+    const auto r200 = ComputeEffectiveResolution(ResolutionScale::k1080p_1_5x, AaMode::kSsaa200x);
+    Expect(r200.x_num == 3 && r200.x_denom == 1 && r200.width == 3840 && r200.height == 2160,
+           "1080p + SSAA 2x -> 3/1 (3840x2160)");
+  }
+
+  // 720p base
+  {
+    const auto r125 = ComputeEffectiveResolution(ResolutionScale::k720p_1x, AaMode::kSsaa125x);
+    Expect(r125.x_num == 5 && r125.x_denom == 4 && r125.width == 1600 && r125.height == 900,
+           "720p + SSAA 1.25x -> 5/4 (1600x900)");
+    const auto r150 = ComputeEffectiveResolution(ResolutionScale::k720p_1x, AaMode::kSsaa150x);
+    Expect(r150.x_num == 3 && r150.x_denom == 2 && r150.width == 1920 && r150.height == 1080,
+           "720p + SSAA 1.5x -> 3/2 (1920x1080)");
+    const auto r200 = ComputeEffectiveResolution(ResolutionScale::k720p_1x, AaMode::kSsaa200x);
+    Expect(r200.x_num == 2 && r200.x_denom == 1 && r200.width == 2560 && r200.height == 1440,
+           "720p + SSAA 2x -> 2/1 (2560x1440)");
+  }
+
+  // 2160p base (4x clamp check)
+  {
+    const auto r125 = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kSsaa125x);
+    Expect(r125.x_num == 15 && r125.x_denom == 4 && r125.width == 4800 && r125.height == 2700 && !r125.clamped,
+           "2160p + SSAA 1.25x -> 15/4 (4800x2700)");
+    const auto r150 = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kSsaa150x);
+    Expect(r150.x_num == 4 && r150.x_denom == 1 && r150.clamped,
+           "2160p + SSAA 1.5x clamps to 4/1");
+    const auto r200 = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kSsaa200x);
+    Expect(r200.x_num == 4 && r200.x_denom == 1 && r200.clamped,
+           "2160p + SSAA 2x clamps to 4/1");
+  }
+
+  // Steam Deck 16:10 base
+  {
+    const auto r200 = ComputeEffectiveResolution(ResolutionScale::k800p_SteamDeck, AaMode::kSsaa200x);
+    Expect(r200.x_num == 2 && r200.x_denom == 1 && r200.y_num == 5 && r200.y_denom == 2 &&
+               r200.width == 2560 && r200.height == 1800 && r200.present_aspect == "16:10",
+           "SteamDeck + SSAA 2x -> 2/1 x 5/2 (2560x1800)");
+  }
+
+  // Auto recommendation VRAM tiers + calibrated override
+  Expect(RecommendAutoSsaaStep(ResolutionScale::k1080p_1_5x, 16384, 0) == AaMode::kSsaa200x,
+         "Auto 16GB @1080p -> 2x");
+  Expect(RecommendAutoSsaaStep(ResolutionScale::k1440p_2x, 16384, 0) == AaMode::kSsaa150x,
+         "Auto 16GB @1440p -> 1.5x");
+  Expect(RecommendAutoSsaaStep(ResolutionScale::k1440p_2x, 8192, 0) == AaMode::kSsaa125x,
+         "Auto 8GB @1440p -> 1.25x");
+  Expect(RecommendAutoSsaaStep(ResolutionScale::k1080p_1_5x, 4096, 0) == AaMode::kSsaa125x,
+         "Auto 4GB @1080p -> 1.25x");
+  Expect(RecommendAutoSsaaStep(ResolutionScale::k1440p_2x, 4096, 3) == AaMode::kSsaa200x,
+         "Auto calibrated_step=3 overrides VRAM tier");
+
+  // Full SaveSettings -> LoadSettings round-trip preserving calibrated step and unrelated keys
+  const auto acfa_toml = temp_dir / "ssaa_acfa.toml";
+  const auto f6_ini = temp_dir / "ssaa_f6.ini";
+  {
+    std::ofstream out(f6_ini, std::ios::binary);
+    out << "[ssaa]\n"
+        << "ssaa_calibrated_step=2\n"
+        << "ssaa_calibrated_gpu_p95_ms=8.450000\n"
+        << "[gtao]\n"
+        << "gtao_radius=3.500000\n";
+  }
+
+  auto test_ssaa_rt = [&](AaMode mode, AaMode auto_step, ResolutionScale base_res,
+                          const char* exp_x, const char* exp_xd) {
+    acfa_launcher::LauncherSettings s;
+    s.resolution_scale = base_res;
+    s.aa_mode = mode;
+    s.ssaa_auto_resolved_step = auto_step;
+    Expect(acfa_launcher::SaveSettings(s, acfa_toml, f6_ini).ok, "SaveSettings SSAA ok");
+    const auto loaded = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(loaded.aa_mode == mode, "SSAA round-trip aa_mode");
+    Expect(loaded.resolution_scale == base_res, "SSAA round-trip base resolution_scale");
+    Expect(loaded.ssaa_calibrated_step == 2, "SSAA calibration step preserved");
+    const std::string t = ReadAllText(acfa_toml);
+    Expect(t.find(std::string("resolution_scale_x = ") + exp_x) != std::string::npos,
+           "SSAA effective resolution_scale_x");
+    Expect(t.find(std::string("resolution_scale_x_denom = ") + exp_xd) != std::string::npos,
+           "SSAA effective resolution_scale_x_denom");
+    Expect(t.find("swap_post_effect = \"none\"") != std::string::npos,
+           "SSAA disables swap FXAA");
+    const std::string ini = ReadAllText(f6_ini);
+    Expect(ini.find("smaa_enabled=0") != std::string::npos, "SSAA disables SMAA");
+    Expect(ini.find("ssaa_filter=1") != std::string::npos, "SSAA sets Lanczos2 filter=1");
+    Expect(ini.find("ssaa_calibrated_step=2") != std::string::npos,
+           "SSAA INI preserves calibrated step");
+    Expect(ini.find("gtao_radius=3.500000") != std::string::npos,
+           "SSAA INI preserves unrelated keys");
+  };
+
+  test_ssaa_rt(AaMode::kSsaa125x, AaMode::kSsaa150x, ResolutionScale::k1440p_2x, "5", "2");
+  test_ssaa_rt(AaMode::kSsaa150x, AaMode::kSsaa150x, ResolutionScale::k1440p_2x, "3", "1");
+  test_ssaa_rt(AaMode::kSsaa200x, AaMode::kSsaa150x, ResolutionScale::k1440p_2x, "4", "1");
+  test_ssaa_rt(AaMode::kSsaaAuto, AaMode::kSsaa150x, ResolutionScale::k1080p_1_5x, "9", "4");
+}
+
 }  // namespace
 
 int main() {
@@ -371,6 +495,7 @@ int main() {
   TestGdfxValidation(temp_dir);
   TestExtractedFolderValidation(temp_dir);
   TestConfigRoundTripAndPreservation(temp_dir);
+  TestSsaaEffectiveResolutionAndRoundTrip(temp_dir);
 
   std::filesystem::remove_all(temp_dir, ec);
 

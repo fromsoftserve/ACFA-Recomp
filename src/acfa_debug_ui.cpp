@@ -64,6 +64,20 @@ constexpr std::array<const char*, 4> kSmaaPresetNames = {
     "Ultra",
 };
 
+constexpr std::array<const char*, 4> kSsaaFilterNames = {
+    "Off (Bilinear)",
+    "Lanczos2 (Linear)",
+    "Mitchell Bicubic (Linear)",
+    "Box / Area (Linear)",
+};
+
+constexpr std::array<const char*, 4> kSsaaStepNames = {
+    "1.0x (Native / Off)",
+    "1.25x",
+    "1.5x",
+    "2.0x",
+};
+
 constexpr std::array<const char*, 3> kDepthZModeNames = {
     "Auto",
     "Force Reversed-Z",
@@ -280,6 +294,16 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "image_vibrance=" << bridge.image_vibrance.load(std::memory_order_relaxed) << '\n';
   out << "image_temperature=" << bridge.image_temperature.load(std::memory_order_relaxed) << '\n';
   out << "image_tint=" << bridge.image_tint.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[ssaa]\n";
+  out << "ssaa_filter=" << bridge.ssaa_filter.load(std::memory_order_relaxed) << '\n';
+  out << "ssaa_sharpness=" << bridge.ssaa_sharpness.load(std::memory_order_relaxed) << '\n';
+  out << "ssaa_mode=" << bridge.ssaa_mode.load(std::memory_order_relaxed) << '\n';
+  out << "ssaa_base_res=" << bridge.ssaa_base_res.load(std::memory_order_relaxed) << '\n';
+  out << "ssaa_calibrated_step=" << bridge.ssaa_calibrated_step.load(std::memory_order_relaxed)
+      << '\n';
+  out << "ssaa_calibrated_gpu_p95_ms="
+      << bridge.ssaa_calibrated_gpu_p95_ms.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[smaa]\n";
   out << "smaa_enabled=" << bridge.smaa_enabled.load(std::memory_order_relaxed) << '\n';
@@ -569,6 +593,20 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     } else if (key == "rubicon_aa_vfx_reactive") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.rubicon_aa_vfx_reactive);
     }
+    // [ssaa]
+    else if (key == "ssaa_filter") {
+      ParseAndStoreUint(val, 0u, 3u, bridge.ssaa_filter);
+    } else if (key == "ssaa_sharpness") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ssaa_sharpness);
+    } else if (key == "ssaa_mode") {
+      ParseAndStoreUint(val, 0u, 4u, bridge.ssaa_mode);
+    } else if (key == "ssaa_base_res") {
+      ParseAndStoreUint(val, 0u, 5u, bridge.ssaa_base_res);
+    } else if (key == "ssaa_calibrated_step") {
+      ParseAndStoreUint(val, 0u, 3u, bridge.ssaa_calibrated_step);
+    } else if (key == "ssaa_calibrated_gpu_p95_ms") {
+      ParseAndStoreFloat(val, 0.0f, 200.0f, bridge.ssaa_calibrated_gpu_p95_ms);
+    }
     // [volumetric_fog]
     else if (key == "volfog_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.volfog_enabled);
@@ -790,6 +828,11 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                  std::memory_order_relaxed);
   bridge.image_tint.store(defaults.image_tint.load(std::memory_order_relaxed),
                           std::memory_order_relaxed);
+  // [ssaa] (keep launcher ssaa_mode/ssaa_base_res/calibration intact)
+  bridge.ssaa_filter.store(defaults.ssaa_filter.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.ssaa_sharpness.store(defaults.ssaa_sharpness.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
   // [smaa]
   bridge.smaa_enabled.store(defaults.smaa_enabled.load(std::memory_order_relaxed),
                             std::memory_order_relaxed);
@@ -1223,6 +1266,83 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
       // ==================== AA ====================
       if (ImGui::BeginTabItem("AA")) {
+        if (ImGui::CollapsingHeader("Supersampling (SSAA) & GPU Headroom",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("ssaa");
+          int filter_idx = static_cast<int>(bridge->ssaa_filter.load(std::memory_order_relaxed));
+          filter_idx = std::clamp(filter_idx, 0, 3);
+          if (ImGui::Combo("Downsample Filter", &filter_idx, kSsaaFilterNames.data(),
+                           static_cast<int>(kSsaaFilterNames.size()))) {
+            bridge->ssaa_filter.store(static_cast<uint32_t>(filter_idx), std::memory_order_relaxed);
+          }
+          SliderFloatWithRevert("Micro-Sharpen", bridge->ssaa_sharpness,
+                                defs.ssaa_sharpness.load(std::memory_order_relaxed), 0.0f, 1.0f,
+                                "%.2f", 0,
+                                "Subtle anti-ringed unsharp mask applied inside linear core bounds");
+
+          const bool ssaa_active = bridge->ssaa_active.load(std::memory_order_relaxed) != 0;
+          const uint32_t ssaa_af = std::min<uint32_t>(
+              bridge->ssaa_active_filter.load(std::memory_order_relaxed), 3u);
+          const uint32_t src_w = bridge->ssaa_src_w.load(std::memory_order_relaxed);
+          const uint32_t src_h = bridge->ssaa_src_h.load(std::memory_order_relaxed);
+          const uint32_t dst_w = bridge->ssaa_dst_w.load(std::memory_order_relaxed);
+          const uint32_t dst_h = bridge->ssaa_dst_h.load(std::memory_order_relaxed);
+          if (ssaa_active && dst_w > 0 && dst_h > 0) {
+            const float ratio = static_cast<float>(src_w) / static_cast<float>(dst_w);
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                               "SSAA Active: %ux%u -> %ux%u (%.2fx) | %s", src_w, src_h, dst_w,
+                               dst_h, ratio, kSsaaFilterNames[ssaa_af]);
+          } else {
+            ImGui::TextDisabled(
+                "SSAA Downsampler Idle (%ux%u -> %ux%u; raise Internal Res or enable SSAA in "
+                "Launcher)",
+                src_w, src_h, dst_w, dst_h);
+          }
+
+          ImGui::Spacing();
+          const bool timing_valid = bridge->gpu_timing_valid.load(std::memory_order_relaxed) != 0;
+          if (timing_valid) {
+            const float avg_ms = bridge->gpu_frame_ms_avg.load(std::memory_order_relaxed);
+            const float p95_ms = bridge->gpu_frame_ms_p95.load(std::memory_order_relaxed);
+            const float headroom = bridge->gpu_headroom_pct.load(std::memory_order_relaxed);
+            const uint32_t rec_step = std::min<uint32_t>(
+                bridge->ssaa_recommended_step.load(std::memory_order_relaxed), 3u);
+            const uint32_t rec_w = bridge->ssaa_recommended_w.load(std::memory_order_relaxed);
+            const uint32_t rec_h = bridge->ssaa_recommended_h.load(std::memory_order_relaxed);
+            ImVec4 hr_color(0.35f, 1.0f, 0.45f, 1.0f);
+            if (headroom < 5.0f) {
+              hr_color = ImVec4(1.0f, 0.35f, 0.35f, 1.0f);
+            } else if (headroom < 20.0f) {
+              hr_color = ImVec4(1.0f, 0.85f, 0.30f, 1.0f);
+            }
+            ImGui::TextColored(hr_color,
+                               "GPU Frame Time: %.2f ms avg | %.2f ms P95 (%.0f%% headroom to 60 "
+                               "fps)",
+                               avg_ms, p95_ms, headroom);
+            ImGui::Text("Recommended SSAA (60 fps target): %s (%ux%u)", kSsaaStepNames[rec_step],
+                        rec_w, rec_h);
+
+            static std::string cal_status;
+            if (ImGui::Button("Save GPU Calibration for Launcher Auto-SSAA")) {
+              bridge->ssaa_calibrated_step.store(rec_step, std::memory_order_relaxed);
+              bridge->ssaa_calibrated_gpu_p95_ms.store(p95_ms, std::memory_order_relaxed);
+              std::filesystem::path saved_path;
+              if (SaveF6Settings(*bridge, &saved_path)) {
+                cal_status = "Saved calibration: " + std::string(kSsaaStepNames[rec_step]) +
+                             " -> " + saved_path.filename().string();
+              } else {
+                cal_status = "Failed to save calibration INI.";
+              }
+            }
+            if (!cal_status.empty()) {
+              ImGui::TextDisabled("%s", cal_status.c_str());
+            }
+          } else {
+            ImGui::TextDisabled("GPU Headroom: Collecting D3D12 timestamp samples...");
+          }
+          ImGui::PopID();
+        }
+
         if (ImGui::CollapsingHeader("SMAA 1x (Morphological AA)", ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("smaa");
           bool smaa_enabled = bridge->smaa_enabled.load(std::memory_order_relaxed) != 0;

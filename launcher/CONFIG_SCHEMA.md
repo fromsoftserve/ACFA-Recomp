@@ -64,9 +64,16 @@ Written using `key=value` with no spaces around `=` to match `SaveF6Settings()` 
 | `[volumetric_fog]` | `volfog_enabled` | `0` \| `1` | Volumetric Fog toggle (default `0`) |
 | `[motion_blur]` | `disable_dof` | `0` \| `1` | Inverted: `0` = Depth of Field ON, `1` = OFF |
 | `[smaa]` | `smaa_enabled` | `0` \| `1` | `1` when SMAA is selected, else `0` |
+| `[ssaa]` | `ssaa_filter` | `0..3` | `0` = Bilinear, `1` = Lanczos2 Linear (default), `2` = Mitchell Bicubic Linear, `3` = Box/Area Linear |
+| `[ssaa]` | `ssaa_sharpness` | `0.0..1.0` | Subtle anti-ringed unsharp mask applied inside linear core bounds |
+| `[ssaa]` | `ssaa_mode` | `0..4` | `0` = Off, `1` = SSAA `1.25x`, `2` = SSAA `1.5x`, `3` = SSAA `2x`, `4` = SSAA `Auto` |
+| `[ssaa]` | `ssaa_base_res` | `0..5` | Saved base `ResolutionScale` ordinal used by launcher to reconstruct `(base, ssaa)` |
+| `[ssaa]` | `ssaa_calibrated_step` | `0..3` | Saved in-game GPU timestamp calibration (`0` = None, `1` = `1.25x`, `2` = `1.5x`, `3` = `2x`) |
+| `[ssaa]` | `ssaa_calibrated_gpu_p95_ms` | float | Measured P95 GPU frame time in ms at calibration time |
 | `[ggx]` | `ggx_enabled` | `0` \| `1` | `0` = Original (Unnormalized Phong), `1` = GGX Diffuse/Specular |
 
 ### Anti-Aliasing Precedence on Load
-1. If `smaa_enabled=1` in `acfa_f6_settings.ini` → **SMAA** (`kSmaa`)
-2. Else if `[gpu.xenos].swap_post_effect` is `"fxaa"` or `"fxaa_extreme"` → **FXAA** (`kFxaa`)
-3. Else → **Original MSAA** (`kMsaaOriginal`)
+1. If `ssaa_mode` is `1..4` in `acfa_f6_settings.ini` → **SSAA** (`kSsaa125x` / `kSsaa150x` / `kSsaa200x` / `kSsaaAuto`), restoring `resolution_scale` from `ssaa_base_res` when present
+2. Else if `smaa_enabled=1` in `acfa_f6_settings.ini` → **SMAA** (`kSmaa`)
+3. Else if `[gpu.xenos].swap_post_effect` is `"fxaa"` or `"fxaa_extreme"` → **FXAA** (`kFxaa`)
+4. Else → **Original MSAA** (`kMsaaOriginal`)

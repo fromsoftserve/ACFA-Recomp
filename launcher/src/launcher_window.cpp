@@ -363,15 +363,103 @@ void LauncherWindow::CreateCompositedBackground() {
                 static_cast<Gdiplus::REAL>(src_w), static_cast<Gdiplus::REAL>(src_h),
                 Gdiplus::UnitPixel);
   } else {
-    // Sleek dark gunmetal gradient fallback if artwork is missing.
-    Gdiplus::LinearGradientBrush fallback(
+    // Crisp dark tactical HUD procedural backdrop when no custom launcher_bg.jpg is present.
+    Gdiplus::LinearGradientBrush base_grad(
         Gdiplus::Point(0, 0), Gdiplus::Point(w, h),
-        Gdiplus::Color(255, 22, 27, 35), Gdiplus::Color(255, 12, 15, 20));
-    g.FillRectangle(&fallback, 0, 0, w, h);
+        Gdiplus::Color(255, 22, 27, 35), Gdiplus::Color(255, 10, 13, 18));
+    g.FillRectangle(&base_grad, 0, 0, w, h);
+
+    // Subtle soft warm amber directional accent glow behind the left telemetry region.
+    {
+      Gdiplus::GraphicsPath glow_path;
+      const Gdiplus::REAL gx = static_cast<Gdiplus::REAL>(Scale(-120));
+      const Gdiplus::REAL gy = static_cast<Gdiplus::REAL>(Scale(160));
+      const Gdiplus::REAL gw = static_cast<Gdiplus::REAL>(Scale(680));
+      const Gdiplus::REAL gh = static_cast<Gdiplus::REAL>(Scale(620));
+      glow_path.AddEllipse(gx, gy, gw, gh);
+      Gdiplus::PathGradientBrush pgb(&glow_path);
+      pgb.SetCenterColor(Gdiplus::Color(34, 224, 138, 46));
+      Gdiplus::Color edge_colors[1] = {Gdiplus::Color(0, 224, 138, 46)};
+      int count = 1;
+      pgb.SetSurroundColors(edge_colors, &count);
+      g.FillPath(&pgb, &glow_path);
+    }
+
+    // Subtle coordinate grid (32px logical spacing).
+    {
+      const int step = Scale(32);
+      Gdiplus::Pen grid_pen(Gdiplus::Color(16, 130, 152, 184), 1.0f);
+      for (int x = step; x < w; x += step) {
+        g.DrawLine(&grid_pen, x, 0, x, h);
+      }
+      for (int y = step; y < h; y += step) {
+        g.DrawLine(&grid_pen, 0, y, w, y);
+      }
+      Gdiplus::Pen major_pen(Gdiplus::Color(26, 160, 184, 214), 1.0f);
+      for (int x = step * 4; x < w; x += step * 4) {
+        g.DrawLine(&major_pen, x, 0, x, h);
+      }
+      for (int y = step * 4; y < h; y += step * 4) {
+        g.DrawLine(&major_pen, 0, y, w, y);
+      }
+    }
+
+    // Tactical HUD framing geometry: concentric telemetry rings & reticle ticks in lower-left open area.
+    {
+      const Gdiplus::REAL cx = static_cast<Gdiplus::REAL>(Scale(210));
+      const Gdiplus::REAL cy = static_cast<Gdiplus::REAL>(Scale(368));
+      Gdiplus::Pen ring_outer(Gdiplus::Color(36, 224, 138, 46), 1.25f);
+      Gdiplus::Pen ring_mid(Gdiplus::Color(28, 128, 150, 182), 1.0f);
+      Gdiplus::Pen ring_inner(Gdiplus::Color(22, 224, 138, 46), 1.0f);
+
+      const Gdiplus::REAL r1 = static_cast<Gdiplus::REAL>(Scale(136));
+      const Gdiplus::REAL r2 = static_cast<Gdiplus::REAL>(Scale(98));
+      const Gdiplus::REAL r3 = static_cast<Gdiplus::REAL>(Scale(58));
+      g.DrawArc(&ring_outer, cx - r1, cy - r1, r1 * 2.0f, r1 * 2.0f, 195.0f, 110.0f);
+      g.DrawArc(&ring_outer, cx - r1, cy - r1, r1 * 2.0f, r1 * 2.0f, 20.0f, 95.0f);
+      g.DrawEllipse(&ring_mid, cx - r2, cy - r2, r2 * 2.0f, r2 * 2.0f);
+      g.DrawArc(&ring_inner, cx - r3, cy - r3, r3 * 2.0f, r3 * 2.0f, 125.0f, 250.0f);
+
+      // Subtle crosshair ticks.
+      const Gdiplus::REAL tick_gap = static_cast<Gdiplus::REAL>(Scale(16));
+      const Gdiplus::REAL tick_len = static_cast<Gdiplus::REAL>(Scale(162));
+      Gdiplus::Pen tick_pen(Gdiplus::Color(28, 148, 170, 202), 1.0f);
+      g.DrawLine(&tick_pen, cx - tick_len, cy, cx - tick_gap, cy);
+      g.DrawLine(&tick_pen, cx + tick_gap, cy, cx + tick_len, cy);
+      g.DrawLine(&tick_pen, cx, cy - tick_len, cx, cy - tick_gap);
+      g.DrawLine(&tick_pen, cx, cy + tick_gap, cx, cy + tick_len);
+
+      // Diagonal accent lines framing the lower-left HUD zone.
+      Gdiplus::Pen diag_pen(Gdiplus::Color(22, 224, 138, 46), 1.0f);
+      g.DrawLine(&diag_pen, static_cast<Gdiplus::REAL>(Scale(16)),
+                 static_cast<Gdiplus::REAL>(Scale(492)),
+                 static_cast<Gdiplus::REAL>(Scale(92)),
+                 static_cast<Gdiplus::REAL>(Scale(416)));
+      g.DrawLine(&diag_pen, static_cast<Gdiplus::REAL>(Scale(312)),
+                 static_cast<Gdiplus::REAL>(Scale(258)),
+                 static_cast<Gdiplus::REAL>(Scale(388)),
+                 static_cast<Gdiplus::REAL>(Scale(182)));
+
+      // Crisp corner brackets in the bottom-right open area.
+      Gdiplus::Pen bracket_pen(Gdiplus::Color(42, 224, 138, 46), 1.5f);
+      const Gdiplus::REAL bx1 = static_cast<Gdiplus::REAL>(Scale(876));
+      const Gdiplus::REAL by1 = static_cast<Gdiplus::REAL>(Scale(556));
+      const Gdiplus::REAL bl = static_cast<Gdiplus::REAL>(Scale(18));
+      g.DrawLine(&bracket_pen, bx1, by1, bx1 - bl, by1);
+      g.DrawLine(&bracket_pen, bx1, by1, bx1, by1 - bl);
+    }
+
+    // Subtle scanline texture band across the top edge for mechanical polish.
+    {
+      Gdiplus::LinearGradientBrush top_accent(
+          Gdiplus::Point(0, 0), Gdiplus::Point(w, 0),
+          Gdiplus::Color(110, 224, 138, 46), Gdiplus::Color(0, 224, 138, 46));
+      g.FillRectangle(&top_accent, 0, 0, w, Scale(2));
+    }
   }
 
   // Soft subtle scrim ONLY behind the right control area (y <= 498),
-  // leaving White Glint (left) and the AC:FA logo (bottom-right, y > 498) bright & unobstructed.
+  // keeping the left visual area and bottom-right corner clean and balanced.
   const Gdiplus::REAL scrim_x = static_cast<Gdiplus::REAL>(Scale(390));
   const Gdiplus::REAL scrim_w = static_cast<Gdiplus::REAL>(w) - scrim_x;
   const Gdiplus::REAL scrim_h = static_cast<Gdiplus::REAL>(Scale(498));
@@ -380,7 +468,7 @@ void LauncherWindow::CreateCompositedBackground() {
       Gdiplus::Color(0, 8, 11, 16), Gdiplus::Color(92, 8, 11, 16));
   g.FillRectangle(&right_scrim, scrim_x, 0.0f, scrim_w, scrim_h);
 
-  // Soft vertical fade at the bottom of the right scrim so there is no hard edge above the logo.
+  // Soft vertical fade at the bottom of the right scrim so there is no hard edge.
   const Gdiplus::REAL fade_top = static_cast<Gdiplus::REAL>(Scale(468));
   const Gdiplus::REAL fade_h = static_cast<Gdiplus::REAL>(Scale(34));
   Gdiplus::LinearGradientBrush scrim_fade_clear(
@@ -408,7 +496,7 @@ void LauncherWindow::CreateCompositedBackground() {
     g.FillPath(&amber_brush, &accent_path);
   }
 
-  // --- Compact Credits Card (empty upper-left sky space above White Glint) ---
+  // --- Compact Credits Card (upper-left panel) ---
   FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(kCreditsX)),
                          static_cast<Gdiplus::REAL>(Scale(kCreditsY)),
                          static_cast<Gdiplus::REAL>(Scale(kCreditsW)),
@@ -765,6 +853,9 @@ void LauncherWindow::OnCreate() {
       !paths_.rexglue_exe.empty() && std::filesystem::is_regular_file(paths_.rexglue_exe, ec);
 
   settings_ = LoadSettings(paths_.acfa_toml, paths_.f6_settings_ini);
+  gpu_info_ = ProbePrimaryGpu();
+  settings_.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
+      settings_.resolution_scale, gpu_info_.dedicated_vram_mb, settings_.ssaa_calibrated_step);
 
   if (acfa_exe_exists_) {
     footer_engine_text_ = L"Engine: acfa.exe ready";
@@ -777,6 +868,7 @@ void LauncherWindow::OnCreate() {
   CreateCompositedBackground();
   BuildControls();
   ApplySettingsToControls(settings_);
+  UpdateFooterSummary();
   RefreshValidation();
 }
 
@@ -842,10 +934,14 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_resolution_, L"1440p (2x)");
   AddComboItem(combo_resolution_, L"2160p / 4K (3x)");
 
-  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 1), 256, 160);
+  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 1), 256, 220);
   AddComboItem(combo_aa_, L"Original (2x MSAA)");
   AddComboItem(combo_aa_, L"FXAA");
   AddComboItem(combo_aa_, L"SMAA");
+  AddComboItem(combo_aa_, L"SSAA (1.25x)");
+  AddComboItem(combo_aa_, L"SSAA (1.5x)");
+  AddComboItem(combo_aa_, L"SSAA (2x)");
+  AddComboItem(combo_aa_, L"SSAA (Auto)");
 
   combo_ao_ = make_combo(kIdComboAo, 632, kGraphicsRowY0 + (kGraphicsRowStep * 2), 256, 160);
   AddComboItem(combo_ao_, L"Original");
@@ -897,7 +993,9 @@ void LauncherWindow::BuildControls() {
         L"Smooths jagged edges on mechs, geometry, and fine silhouettes.\n"
         L"\u2022 Original (2x MSAA): Native Xbox 360 hardware AA with zero blur.\n"
         L"\u2022 FXAA: Fast full-screen edge smoothing with slight softness.\n"
-        L"\u2022 SMAA: High-quality pre-HUD edge smoothing that keeps textures sharp.";
+        L"\u2022 SMAA: High-quality pre-HUD edge smoothing that keeps textures sharp.\n"
+        L"\u2022 SSAA (1.25x / 1.5x / 2x): True supersampling above base res with linear-light Lanczos2 downsampling.\n"
+        L"\u2022 SSAA (Auto): Uses saved F6 GPU headroom calibration, or your GPU VRAM tier as fallback.";
     constexpr const wchar_t* kTipAo =
         L"Adds realistic soft contact shading in crevices, joints, and corners.\n"
         L"\u2022 Original: Vanilla Xbox 360 lighting with no extra AO pass.\n"
@@ -994,6 +1092,18 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
     case AaMode::kSmaa:
       aa_idx = 2;
       break;
+    case AaMode::kSsaa125x:
+      aa_idx = 3;
+      break;
+    case AaMode::kSsaa150x:
+      aa_idx = 4;
+      break;
+    case AaMode::kSsaa200x:
+      aa_idx = 5;
+      break;
+    case AaMode::kSsaaAuto:
+      aa_idx = 6;
+      break;
   }
   SetComboSelection(combo_aa_, aa_idx);
 
@@ -1064,10 +1174,25 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
     case 2:
       out.aa_mode = AaMode::kSmaa;
       break;
+    case 3:
+      out.aa_mode = AaMode::kSsaa125x;
+      break;
+    case 4:
+      out.aa_mode = AaMode::kSsaa150x;
+      break;
+    case 5:
+      out.aa_mode = AaMode::kSsaa200x;
+      break;
+    case 6:
+      out.aa_mode = AaMode::kSsaaAuto;
+      break;
     default:
       out.aa_mode = AaMode::kMsaaOriginal;
       break;
   }
+
+  out.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
+      out.resolution_scale, gpu_info_.dedicated_vram_mb, settings_.ssaa_calibrated_step);
 
   out.ao_mode = GetComboSelection(combo_ao_, 1) == 1 ? AoMode::kBitmaskGtao : AoMode::kOriginal;
 
@@ -1127,6 +1252,50 @@ void LauncherWindow::RefreshValidation() {
   }
 
   RefreshExtractButtonState();
+}
+
+void LauncherWindow::UpdateFooterSummary() {
+  if (!combo_resolution_ || !combo_aa_) {
+    return;
+  }
+  const LauncherSettings cur = GatherSettingsFromControls();
+  if (IsSsaaMode(cur.aa_mode)) {
+    const EffectiveResolution eff = ComputeEffectiveResolution(
+        cur.resolution_scale, cur.aa_mode, cur.ssaa_auto_resolved_step);
+    auto step_label = [](AaMode mode) -> const wchar_t* {
+      switch (mode) {
+        case AaMode::kSsaa125x:
+          return L"1.25x";
+        case AaMode::kSsaa150x:
+          return L"1.5x";
+        case AaMode::kSsaa200x:
+          return L"2x";
+        default:
+          return L"1.5x";
+      }
+    };
+    if (cur.aa_mode == AaMode::kSsaaAuto) {
+      footer_config_text_ = L"SSAA Auto (" + std::wstring(step_label(cur.ssaa_auto_resolved_step)) +
+                            L") -> " + std::to_wstring(eff.width) + L"x" +
+                            std::to_wstring(eff.height);
+      if (eff.clamped) {
+        footer_config_text_ += L" (4x max)";
+      }
+      if (settings_.ssaa_calibrated_step > 0) {
+        footer_config_text_ += L" | F6 Calibrated";
+      } else if (gpu_info_.valid && !gpu_info_.name.empty()) {
+        footer_config_text_ += L" | " + Utf8ToWide(gpu_info_.name);
+      }
+    } else {
+      footer_config_text_ = L"SSAA " + std::wstring(step_label(cur.aa_mode)) + L" -> " +
+                            std::to_wstring(eff.width) + L"x" + std::to_wstring(eff.height) +
+                            (eff.clamped ? L" (4x max)" : L" (Lanczos2)");
+    }
+  } else {
+    footer_config_text_ =
+        L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
+  }
+  InvalidateRectLogical(kFooterPillX, kFooterPillY, kFooterPillW, kFooterPillH);
 }
 
 void LauncherWindow::RefreshExtractButtonState() {
@@ -1377,6 +1546,11 @@ HBRUSH LauncherWindow::OnCtlColor(HDC hdc, HWND ctrl, UINT msg) {
 void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
   if (control_id == kIdEditGamePath && notify_code == EN_CHANGE && !updating_path_text_) {
     RefreshValidation();
+    return;
+  }
+  if ((control_id == kIdComboResolution || control_id == kIdComboAa) &&
+      notify_code == CBN_SELCHANGE) {
+    UpdateFooterSummary();
     return;
   }
   if (notify_code != BN_CLICKED) {

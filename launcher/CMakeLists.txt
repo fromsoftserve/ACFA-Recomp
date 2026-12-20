@@ -11,8 +11,12 @@ add_library(acfa_launcher_core STATIC
     src/game_validator.cpp
     src/config_io.cpp
     src/extractor.cpp
+    src/gpu_probe.cpp
 )
 target_include_directories(acfa_launcher_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+    target_link_libraries(acfa_launcher_core PUBLIC dxgi)
+endif()
 if(MSVC OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     target_compile_options(acfa_launcher_core PRIVATE /W4 /EHsc)
 else()

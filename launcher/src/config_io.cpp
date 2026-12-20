@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -226,6 +228,22 @@ std::optional<int> ParseInt(const std::string& raw) {
     std::size_t idx = 0;
     const int v = std::stoi(trimmed, &idx, 10);
     if (idx == trimmed.size()) {
+      return v;
+    }
+  } catch (...) {
+  }
+  return std::nullopt;
+}
+
+std::optional<float> ParseFloat(const std::string& raw) {
+  const std::string trimmed = Trim(raw);
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  try {
+    std::size_t idx = 0;
+    const float v = std::stof(trimmed, &idx);
+    if (idx == trimmed.size() && std::isfinite(v)) {
       return v;
     }
   } catch (...) {
@@ -547,10 +565,20 @@ ResolutionScale DecodeResolutionScale(int x_num, int x_denom, int y_num, int y_d
   if (x_num <= x_denom) {
     return ResolutionScale::k720p_1x;
   }
-  if (x_num == 2 * x_denom) {
+  const double ratio = static_cast<double>(x_num) / static_cast<double>(x_denom);
+  if (std::abs(ratio - 1.25) < 0.05) {
+    return ResolutionScale::k900p_1_25x;
+  }
+  if (std::abs(ratio - 1.5) < 0.05) {
+    return ResolutionScale::k1080p_1_5x;
+  }
+  if (std::abs(ratio - 2.0) < 0.05) {
     return ResolutionScale::k1440p_2x;
   }
-  return ResolutionScale::k2160p_3x;
+  if (ratio >= 2.5) {
+    return ResolutionScale::k2160p_3x;
+  }
+  return ResolutionScale::k1440p_2x;
 }
 
 void EncodeResolutionScale(ResolutionScale scale, int& x_num, int& x_denom, int& y_num, int& y_denom,
@@ -601,12 +629,115 @@ void EncodeResolutionScale(ResolutionScale scale, int& x_num, int& x_denom, int&
 
 }  // namespace
 
+bool IsSsaaMode(AaMode mode) {
+  switch (mode) {
+    case AaMode::kSsaa125x:
+    case AaMode::kSsaa150x:
+    case AaMode::kSsaa200x:
+    case AaMode::kSsaaAuto:
+      return true;
+    default:
+      return false;
+  }
+}
+
+int AaModeToSsaaModeInt(AaMode mode) {
+  switch (mode) {
+    case AaMode::kSsaa125x:
+      return 1;
+    case AaMode::kSsaa150x:
+      return 2;
+    case AaMode::kSsaa200x:
+      return 3;
+    case AaMode::kSsaaAuto:
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+AaMode SsaaModeIntToAaMode(int value) {
+  switch (value) {
+    case 1:
+      return AaMode::kSsaa125x;
+    case 2:
+      return AaMode::kSsaa150x;
+    case 3:
+      return AaMode::kSsaa200x;
+    case 4:
+      return AaMode::kSsaaAuto;
+    default:
+      return AaMode::kMsaaOriginal;
+  }
+}
+
+EffectiveResolution ComputeEffectiveResolution(ResolutionScale base_res,
+                                               AaMode aa_mode,
+                                               AaMode auto_resolved_step) {
+  EffectiveResolution out;
+  EncodeResolutionScale(base_res, out.x_num, out.x_denom, out.y_num, out.y_denom,
+                        out.present_aspect, out.ui_resolution);
+
+  if (IsSsaaMode(aa_mode)) {
+    AaMode step = (aa_mode == AaMode::kSsaaAuto) ? auto_resolved_step : aa_mode;
+    if (step != AaMode::kSsaa125x && step != AaMode::kSsaa150x && step != AaMode::kSsaa200x) {
+      step = AaMode::kSsaa150x;
+    }
+
+    if (base_res == ResolutionScale::k800p_SteamDeck) {
+      if (step == AaMode::kSsaa125x) {
+        out.x_num = 5;
+        out.x_denom = 4;
+        out.y_num = 3;
+        out.y_denom = 2;
+      } else if (step == AaMode::kSsaa150x) {
+        out.x_num = 3;
+        out.x_denom = 2;
+        out.y_num = 2;
+        out.y_denom = 1;
+      } else {
+        out.x_num = 2;
+        out.x_denom = 1;
+        out.y_num = 5;
+        out.y_denom = 2;
+      }
+    } else {
+      double mult = 1.5;
+      if (step == AaMode::kSsaa125x) {
+        mult = 1.25;
+      } else if (step == AaMode::kSsaa200x) {
+        mult = 2.0;
+      }
+      const double base_scale =
+          static_cast<double>(out.x_num) / static_cast<double>(out.x_denom);
+      const double target = base_scale * mult;
+      out.clamped = (target > 4.001);
+      const int q = std::clamp(static_cast<int>(std::lround(target * 4.0)), 4, 16);
+      const int g = std::gcd(q, 4);
+      out.x_num = q / g;
+      out.x_denom = 4 / g;
+      out.y_num = out.x_num;
+      out.y_denom = out.x_denom;
+    }
+  }
+
+  out.width = static_cast<int>(
+      std::lround(1280.0 * static_cast<double>(out.x_num) / static_cast<double>(out.x_denom)));
+  out.height = static_cast<int>(
+      std::lround(720.0 * static_cast<double>(out.y_num) / static_cast<double>(out.y_denom)));
+  return out;
+}
+
 std::string AaModeToSwapPostEffect(AaMode mode) {
   switch (mode) {
     case AaMode::kFxaa:
       return "fxaa";
     case AaMode::kMsaaOriginal:
     case AaMode::kSmaa:
+    case AaMode::kSsaa125x:
+    case AaMode::kSsaa150x:
+    case AaMode::kSsaa200x:
+    case AaMode::kSsaaAuto:
     default:
       return "none";
   }
@@ -752,15 +883,45 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
     }
   }
 
-  // AA precedence: INI smaa_enabled=1 -> kSmaa; else TOML swap_post_effect
-  // "fxaa"|"fxaa_extreme" -> kFxaa; else kMsaaOriginal.
+  int ssaa_mode = 0;
+  if (const auto it = ini.find("ssaa_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      ssaa_mode = std::clamp(*v, 0, 4);
+    }
+  }
+  int ssaa_base_res = -1;
+  if (const auto it = ini.find("ssaa_base_res"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      if (*v >= 0 && *v <= 5) {
+        ssaa_base_res = *v;
+      }
+    }
+  }
+  if (const auto it = ini.find("ssaa_calibrated_step"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.ssaa_calibrated_step = std::clamp(*v, 0, 3);
+    }
+  }
+  if (const auto it = ini.find("ssaa_calibrated_gpu_p95_ms"); it != ini.end()) {
+    if (const auto f = ParseFloat(it->second)) {
+      settings.ssaa_calibrated_gpu_p95_ms = std::clamp(*f, 0.0f, 200.0f);
+    }
+  }
+
+  // AA precedence: INI ssaa_mode (1..4) -> SSAA; else smaa_enabled=1 -> kSmaa;
+  // else TOML swap_post_effect "fxaa"|"fxaa_extreme" -> kFxaa; else kMsaaOriginal.
   bool smaa_enabled = false;
   if (const auto it = ini.find("smaa_enabled"); it != ini.end()) {
     if (const auto b = ParseBool(it->second)) {
       smaa_enabled = *b;
     }
   }
-  if (smaa_enabled) {
+  if (ssaa_mode >= 1 && ssaa_mode <= 4) {
+    settings.aa_mode = SsaaModeIntToAaMode(ssaa_mode);
+    if (ssaa_base_res >= 0) {
+      settings.resolution_scale = static_cast<ResolutionScale>(ssaa_base_res);
+    }
+  } else if (smaa_enabled) {
     settings.aa_mode = AaMode::kSmaa;
   } else if (swap_post_effect == "fxaa" || swap_post_effect == "fxaa_extreme") {
     settings.aa_mode = AaMode::kFxaa;
@@ -778,14 +939,14 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   bool toml_exists = false;
   auto toml_lines = ReadFileLines(acfa_toml_path, &toml_exists);
 
-  int res_x_num = 2;
-  int res_x_denom = 1;
-  int res_y_num = 2;
-  int res_y_denom = 1;
-  std::string present_aspect;
-  std::string ui_resolution;
-  EncodeResolutionScale(settings.resolution_scale, res_x_num, res_x_denom, res_y_num, res_y_denom,
-                        present_aspect, ui_resolution);
+  const EffectiveResolution eff = ComputeEffectiveResolution(
+      settings.resolution_scale, settings.aa_mode, settings.ssaa_auto_resolved_step);
+  const int res_x_num = eff.x_num;
+  const int res_x_denom = eff.x_denom;
+  const int res_y_num = eff.y_num;
+  const int res_y_denom = eff.y_denom;
+  const std::string& present_aspect = eff.present_aspect;
+  const std::string& ui_resolution = eff.ui_resolution;
   const int aniso_int = static_cast<int>(settings.aniso_mode);
   const std::string normalized_game_root =
       NormalizeForwardSlashes(settings.game_root);
@@ -848,6 +1009,14 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   const int shadow_res_scale = is_2x_shadow ? 2 : 1;
   const int shadow_pcf_sync = is_2x_shadow ? 1 : 0;
 
+  std::vector<std::pair<std::string, std::string>> ssaa_entries = {
+      {"ssaa_mode", std::to_string(AaModeToSsaaModeInt(settings.aa_mode))},
+      {"ssaa_base_res", std::to_string(static_cast<int>(settings.resolution_scale))},
+  };
+  if (IsSsaaMode(settings.aa_mode)) {
+    ssaa_entries.emplace_back("ssaa_filter", "1");
+  }
+
   std::vector<SectionUpdate> ini_updates = {
       {"gtao",
        {{"gtao_enabled",
@@ -862,6 +1031,7 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        {{"volfog_enabled", settings.volumetric_fog ? "1" : "0"}}},
       {"motion_blur",
        {{"disable_dof", settings.depth_of_field ? "0" : "1"}}},
+      {"ssaa", std::move(ssaa_entries)},
       {"smaa",
        {{"smaa_enabled", settings.aa_mode == AaMode::kSmaa ? "1" : "0"}}},
       {"ggx",

@@ -19,9 +19,25 @@ enum class AoMode {
 };
 
 enum class AaMode {
-  kMsaaOriginal,  // Default: native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, rubicon_aa_enabled=0
-  kFxaa,          // native_2x_msaa=true, swap_post_effect="fxaa", smaa_enabled=0, rubicon_aa_enabled=0
-  kSmaa,          // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=1, rubicon_aa_enabled=0
+  kMsaaOriginal,  // Default: native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=0
+  kFxaa,          // native_2x_msaa=true, swap_post_effect="fxaa", smaa_enabled=0, ssaa_mode=0
+  kSmaa,          // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=1, ssaa_mode=0
+  kSsaa125x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=1 (1.25x)
+  kSsaa150x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=2 (1.5x)
+  kSsaa200x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=3 (2.0x)
+  kSsaaAuto,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=4 (Auto)
+};
+
+struct EffectiveResolution {
+  int x_num = 2;
+  int x_denom = 1;
+  int y_num = 2;
+  int y_denom = 1;
+  int width = 2560;
+  int height = 1440;
+  bool clamped = false;
+  std::string present_aspect;
+  std::string ui_resolution;
 };
 
 enum class AnisoMode : int {
@@ -53,6 +69,9 @@ struct LauncherSettings {
   ShadingModel shading_model = ShadingModel::kGgx;
   bool nvidia_pcss = false;     // [shadows] shadow_pcss_enabled=0|1
   bool volumetric_fog = false;  // [volumetric_fog] volfog_enabled=0|1
+  int ssaa_calibrated_step = 0;           // [ssaa] 0=none, 1=1.25x, 2=1.5x, 3=2.0x
+  float ssaa_calibrated_gpu_p95_ms = 0.0f;
+  AaMode ssaa_auto_resolved_step = AaMode::kSsaa150x;
 };
 
 struct ConfigIoResult {
@@ -67,6 +86,12 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
                             const std::filesystem::path& acfa_toml_path,
                             const std::filesystem::path& f6_settings_ini_path);
 
+bool IsSsaaMode(AaMode mode);
+int AaModeToSsaaModeInt(AaMode mode);
+AaMode SsaaModeIntToAaMode(int value);
+EffectiveResolution ComputeEffectiveResolution(ResolutionScale base_res,
+                                               AaMode aa_mode,
+                                               AaMode auto_resolved_step = AaMode::kSsaa150x);
 std::string AaModeToSwapPostEffect(AaMode mode);
 AnisoMode IntToAnisoMode(int value);
 
