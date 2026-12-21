@@ -136,8 +136,24 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
         std::clamp(bridge->shadow_param_a_scale.load(std::memory_order_relaxed), 0.0f, 4.0f);
     const float param_b_scale =
         std::clamp(bridge->shadow_param_b_scale.load(std::memory_order_relaxed), 0.0f, 4.0f);
-    target_bias[0] = orig_bias[0] * c0_scale;
-    target_bias[1] = orig_bias[1] * c1_scale;
+    const float orig_c0_span = std::max(orig_splits[1] - orig_splits[0], 1.0f);
+    const float active_c0_span = std::max(target[1] - target[0], 1.0f);
+    const float c0_auto_bias_scale = std::clamp(active_c0_span / orig_c0_span, 1.0f, 4.0f);
+
+    const float orig_c1_span = std::max(orig_splits[2] - orig_splits[1], 1.0f);
+    const float active_c1_span = std::max(target[2] - target[1], 1.0f);
+    const float c1_span_ratio = active_c1_span / orig_c1_span;
+    const float c1_far_ratio = (orig_splits[2] > 1.0f) ? (target[2] / orig_splits[2]) : scale;
+    const float c1_auto_bias_scale =
+        std::clamp(std::max(c1_span_ratio, c1_far_ratio), 1.0f, 4.0f);
+
+    float base_c0_bias = orig_bias[0];
+    if (orig_bias[1] != 0.0f && (orig_bias[0] * orig_bias[1]) > 0.0f &&
+        std::fabs(orig_bias[0]) > std::fabs(orig_bias[1])) {
+      base_c0_bias = orig_bias[1];
+    }
+    target_bias[0] = base_c0_bias * c0_auto_bias_scale * c0_scale;
+    target_bias[1] = orig_bias[1] * c1_auto_bias_scale * c1_scale;
     target_bias[2] = orig_bias[2] * param_a_scale;
     target_bias[3] = orig_bias[3] * param_b_scale;
     const float req_ext = bridge->shadow_caster_extrusion.load(std::memory_order_relaxed);
@@ -179,6 +195,8 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     bridge->shadow_active_split4.store(target[4], std::memory_order_relaxed);
     bridge->shadow_orig_c0_bias.store(orig_bias[0], std::memory_order_relaxed);
     bridge->shadow_orig_c1_bias.store(orig_bias[1], std::memory_order_relaxed);
+    bridge->shadow_active_c0_bias.store(target_bias[0], std::memory_order_relaxed);
+    bridge->shadow_active_c1_bias.store(target_bias[1], std::memory_order_relaxed);
     bridge->shadow_orig_param_a.store(orig_bias[2], std::memory_order_relaxed);
     bridge->shadow_orig_param_b.store(orig_bias[3], std::memory_order_relaxed);
     bridge->shadow_orig_extrusion.store(orig_extrusion, std::memory_order_relaxed);

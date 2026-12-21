@@ -1,9 +1,9 @@
 diff --git a/include/rex/gpu/acfa_foundation_bridge.h b/include/rex/gpu/acfa_foundation_bridge.h
 new file mode 100644
-index 0000000..72d2077
+index 0000000..7bdcbae
 --- /dev/null
 +++ b/include/rex/gpu/acfa_foundation_bridge.h
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,486 @@
 +#pragma once
 +
 +#include <atomic>
@@ -158,7 +158,7 @@ index 0000000..72d2077
 +  std::atomic<uint32_t> shadow_pancaking_enabled{0};
 +  std::atomic<float> shadow_caster_extrusion{1000.0f};
 +  std::atomic<uint32_t> shadow_disable_caster_cull{0};
-+  std::atomic<float> shadow_c0_bias_scale{0.0f};
++  std::atomic<float> shadow_c0_bias_scale{1.0f};
 +  std::atomic<float> shadow_c1_bias_scale{1.0f};
 +  std::atomic<float> shadow_param_a_scale{1.0f};
 +  std::atomic<float> shadow_param_b_scale{1.0f};
@@ -338,6 +338,8 @@ index 0000000..72d2077
 +  std::atomic<uint32_t> shadow_caster_culled_last_frame{0};
 +  std::atomic<float> shadow_orig_c0_bias{0.0f};
 +  std::atomic<float> shadow_orig_c1_bias{0.0f};
++  std::atomic<float> shadow_active_c0_bias{0.0f};
++  std::atomic<float> shadow_active_c1_bias{0.0f};
 +  std::atomic<float> shadow_orig_param_a{0.0f};
 +  std::atomic<float> shadow_orig_param_b{0.0f};
 +  std::atomic<float> shadow_gpu_orig_depth_bias{0.0f};
@@ -36238,7 +36240,7 @@ index 8604d49..08becd7 100644
 +
  }  // namespace rex::gpu
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
-index 8e2aae4..22393f5 100644
+index 8e2aae4..9cec395 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 @@ -62,17 +62,22 @@ class DXBCShaderTranslator : public ShaderTranslator {
@@ -36262,7 +36264,7 @@ index 8e2aae4..22393f5 100644
       * storage.
       */
 -    static constexpr u32 kVersion = 0x20261208;
-+    static constexpr u32 kVersion = 0x20261238;
++    static constexpr u32 kVersion = 0x20261239;
  
      // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
      enum class DepthStencilMode : u32 {
@@ -36548,7 +36550,7 @@ index 20153f8..0f0f1cb 100644
                dxbc::Src::R(system_temp_result_, vector_result_swizzle),
                instr.GetMemExportStreamConstant() != UINT32_MAX);
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
-index 331a9a8..fb65907 100644
+index 331a9a8..d49b4df 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 @@ -761,10 +761,11 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
@@ -36882,7 +36884,7 @@ index 331a9a8..fb65907 100644
            if (is_stacked) {
              a_.OpLT(dxbc::Dest::R(layer_border_flags_temp, 0b0010),
                      dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.0f));
-@@ -1682,7 +1783,453 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1682,7 +1783,469 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
    if (used_result_zero_components) {
      a_.OpMov(dxbc::Dest::R(system_temp_result_, used_result_zero_components), dxbc::Src::LF(0.0f));
    }
@@ -37153,9 +37155,16 @@ index 331a9a8..fb65907 100644
 +        a_.OpMax(dxbc::Dest::R(p0, 0b1000), dxbc::Src::R(p0, dxbc::Src::kWWWW), min_radius_uv);
 +        a_.OpMin(dxbc::Dest::R(p0, 0b1000), dxbc::Src::R(p0, dxbc::Src::kWWWW), max_radius_uv);
 +
-+        // Hoist z_recv + 0.5 * blocker_bias once into p5.z.
++        // Hoist z_recv + 0.5 * blocker_bias + 2x2 bilinear footprint slope margin into p5.z.
 +        a_.OpMAd(dxbc::Dest::R(p5, 0b0100), blocker_bias, dxbc::Src::LF(0.5f),
 +                 dxbc::Src::R(p0, dxbc::Src::kXXXX));
++        a_.OpAdd(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p2, dxbc::Src::kXXXX).Abs(),
++                 dxbc::Src::R(p2, dxbc::Src::kYYYY).Abs());
++        a_.OpMul(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), inv_atlas_size);
++        a_.OpMul(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), dxbc::Src::LF(0.55f));
++        a_.OpMin(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), dxbc::Src::LF(0.003f));
++        a_.OpAdd(dxbc::Dest::R(p5, 0b0100), dxbc::Src::R(p5, dxbc::Src::kZZZZ),
++                 dxbc::Src::R(p5, dxbc::Src::kWWWW));
 +
 +        // Stage 3: Single compile-time specialized quality loop (16 or 32 taps).
 +        a_.OpMov(dxbc::Dest::R(p0, 0b0010), dxbc::Src::LF(0.0f));
@@ -37179,9 +37188,9 @@ index 331a9a8..fb65907 100644
 +          a_.OpAdd(dxbc::Dest::R(p3, 0b0011), dxbc::Src::R(p4), -dxbc::Src::R(acfa_pcss_temp_));
 +          a_.OpDP2(dxbc::Dest::R(p3, 0b0100), dxbc::Src::R(p2), dxbc::Src::R(p3));
 +          a_.OpMax(dxbc::Dest::R(p3, 0b0100), dxbc::Src::R(p3, dxbc::Src::kZZZZ),
-+                   dxbc::Src::LF(-0.002f));
++                   dxbc::Src::LF(-0.003f));
 +          a_.OpMin(dxbc::Dest::R(p3, 0b0100), dxbc::Src::R(p3, dxbc::Src::kZZZZ),
-+                   dxbc::Src::LF(0.002f));
++                   dxbc::Src::LF(0.003f));
 +          a_.OpAdd(dxbc::Dest::R(p3, 0b0100), dxbc::Src::R(p5, dxbc::Src::kZZZZ),
 +                   dxbc::Src::R(p3, dxbc::Src::kZZZZ));
 +
@@ -37287,8 +37296,8 @@ index 331a9a8..fb65907 100644
 +             dxbc::Src::R(p4, dxbc::Src::kXXXX), dxbc::Src::R(p2, dxbc::Src::kYYYY));
 +    a_.OpMul(dxbc::Dest::R(p2, 0b0010), dxbc::Src::R(p2, dxbc::Src::kYYYY),
 +             dxbc::Src::R(p0, dxbc::Src::kWWWW));
-+    a_.OpMax(dxbc::Dest::R(p2, 0b0011), dxbc::Src::R(p2), dxbc::Src::LF(-2.0f));
-+    a_.OpMin(dxbc::Dest::R(p2, 0b0011), dxbc::Src::R(p2), dxbc::Src::LF(2.0f));
++    a_.OpMax(dxbc::Dest::R(p2, 0b0011), dxbc::Src::R(p2), dxbc::Src::LF(-4.0f));
++    a_.OpMin(dxbc::Dest::R(p2, 0b0011), dxbc::Src::R(p2), dxbc::Src::LF(4.0f));
 +  }
 +  a_.OpEndIf();
 +
@@ -37302,6 +37311,15 @@ index 331a9a8..fb65907 100644
 +           dxbc::Src::R(p3, dxbc::Src::kYYYY));
 +  a_.OpIf(true, dxbc::Src::R(p3, dxbc::Src::kXXXX));
 +  {
++    // Compensate hardware 2x2 bilinear OpSampleCLZ footprint (+/-0.5 host texels) along receiver plane.
++    a_.OpAdd(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p2, dxbc::Src::kXXXX).Abs(),
++             dxbc::Src::R(p2, dxbc::Src::kYYYY).Abs());
++    a_.OpMul(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), inv_atlas_size);
++    a_.OpMul(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), dxbc::Src::LF(0.55f));
++    a_.OpMin(dxbc::Dest::R(p5, 0b1000), dxbc::Src::R(p5, dxbc::Src::kWWWW), dxbc::Src::LF(0.003f));
++    a_.OpAdd(dxbc::Dest::R(p0, 0b0001), dxbc::Src::R(p0, dxbc::Src::kXXXX),
++             dxbc::Src::R(p5, dxbc::Src::kWWWW));
++
 +    // Deterministic 9-tap HW bilinear comparison filter ([1,2,1] x [1,2,1] / 16 = 5x5 Tent).
 +    constexpr f32 kWeights1D[3] = {1.0f, 2.0f, 1.0f};
 +    for (int iy = -1; iy <= 1; ++iy) {
@@ -37316,9 +37334,9 @@ index 331a9a8..fb65907 100644
 +        a_.OpAdd(dxbc::Dest::R(p3, 0b0011), dxbc::Src::R(p4), -dxbc::Src::R(acfa_pcss_temp_));
 +        a_.OpDP2(dxbc::Dest::R(p2, 0b0100), dxbc::Src::R(p2), dxbc::Src::R(p3));
 +        a_.OpMax(dxbc::Dest::R(p2, 0b0100), dxbc::Src::R(p2, dxbc::Src::kZZZZ),
-+                 dxbc::Src::LF(-0.002f));
++                 dxbc::Src::LF(-0.003f));
 +        a_.OpMin(dxbc::Dest::R(p2, 0b0100), dxbc::Src::R(p2, dxbc::Src::kZZZZ),
-+                 dxbc::Src::LF(0.002f));
++                 dxbc::Src::LF(0.003f));
 +        a_.OpAdd(dxbc::Dest::R(p2, 0b1000), dxbc::Src::R(p0, dxbc::Src::kXXXX),
 +                 dxbc::Src::R(p2, dxbc::Src::kZZZZ));
 +

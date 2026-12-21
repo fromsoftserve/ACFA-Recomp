@@ -250,6 +250,7 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << bridge.shadow_disable_caster_cull.load(std::memory_order_relaxed) << '\n';
   out << "shadow_c0_bias_scale=" << bridge.shadow_c0_bias_scale.load(std::memory_order_relaxed)
       << '\n';
+  out << "shadow_c0_bias_version=2\n";
   out << "shadow_c1_bias_scale=" << bridge.shadow_c1_bias_scale.load(std::memory_order_relaxed)
       << '\n';
   out << "shadow_param_a_scale=" << bridge.shadow_param_a_scale.load(std::memory_order_relaxed)
@@ -453,6 +454,7 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
 
   bool saw_shadow_filter_mode = false;
   bool saw_shadow_pcss_enabled = false;
+  bool saw_shadow_c0_bias_version = false;
   std::string line;
   while (std::getline(in, line)) {
     const std::string trimmed = Trim(line);
@@ -531,6 +533,12 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.shadow_disable_caster_cull);
     } else if (key == "shadow_c0_bias_scale") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_c0_bias_scale);
+    } else if (key == "shadow_c0_bias_version") {
+      try {
+        const unsigned long ver = std::stoul(val);
+        saw_shadow_c0_bias_version = (ver >= 2ul);
+      } catch (...) {
+      }
     } else if (key == "shadow_c1_bias_scale") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.shadow_c1_bias_scale);
     } else if (key == "shadow_param_a_scale") {
@@ -793,6 +801,10 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
     const uint32_t pcss_on = bridge.shadow_pcss_enabled.load(std::memory_order_relaxed);
     bridge.shadow_filter_mode.store(pcss_on != 0u ? 2u : 1u, std::memory_order_relaxed);
+  }
+  if (!saw_shadow_c0_bias_version &&
+      bridge.shadow_c0_bias_scale.load(std::memory_order_relaxed) <= 0.001f) {
+    bridge.shadow_c0_bias_scale.store(1.0f, std::memory_order_relaxed);
   }
   if (bridge.gtao_enabled.load(std::memory_order_relaxed) == 0u) {
     bridge.gi_enabled.store(0u, std::memory_order_relaxed);
@@ -2097,11 +2109,14 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                         bridge->shadow_orig_extrusion.load(std::memory_order_relaxed),
                         bridge->shadow_active_extrusion.load(std::memory_order_relaxed),
                         bridge->shadow_caster_culled_last_frame.load(std::memory_order_relaxed));
-            ImGui::Text("CPU Bias (C0/C1+/A/B): %.5f / %.5f / %.5f / %.5f",
+            ImGui::Text("CPU Bias Orig (C0/C1+/A/B): %.5f / %.5f / %.5f / %.5f",
                         bridge->shadow_orig_c0_bias.load(std::memory_order_relaxed),
                         bridge->shadow_orig_c1_bias.load(std::memory_order_relaxed),
                         bridge->shadow_orig_param_a.load(std::memory_order_relaxed),
                         bridge->shadow_orig_param_b.load(std::memory_order_relaxed));
+            ImGui::Text("CPU Bias Active (C0/C1+): %.5f / %.5f",
+                        bridge->shadow_active_c0_bias.load(std::memory_order_relaxed),
+                        bridge->shadow_active_c1_bias.load(std::memory_order_relaxed));
             ImGui::Text("GPU Bias (Const/Slope): %.2f / %.2f",
                         bridge->shadow_gpu_orig_depth_bias.load(std::memory_order_relaxed),
                         bridge->shadow_gpu_orig_slope_bias.load(std::memory_order_relaxed));
