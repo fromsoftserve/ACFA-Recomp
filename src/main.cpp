@@ -31,6 +31,8 @@ class AcfaApp : public rex::app::TitleApp {
                          "true"));
     REX_TRY_VOID(
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.readback_resolve", "some"));
+    REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle,
+                                    "gpu.d3d12.submit_on_primary_buffer_end", "false"));
     REX_TRY_VOID(
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.clear_memory_page_state", "false"));
     REX_TRY_VOID(
