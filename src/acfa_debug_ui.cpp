@@ -288,6 +288,7 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "disable_zoom_blur=" << bridge.disable_zoom_blur.load(std::memory_order_relaxed) << '\n';
   out << "disable_sfx_blur=" << bridge.disable_sfx_blur.load(std::memory_order_relaxed) << '\n';
   out << "disable_dof=" << bridge.disable_dof.load(std::memory_order_relaxed) << '\n';
+  out << "disable_film_grain=" << bridge.disable_film_grain.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[image]\n";
   out << "image_grade_enabled=" << bridge.image_grade_enabled.load(std::memory_order_relaxed)
@@ -582,6 +583,8 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.disable_sfx_blur);
     } else if (key == "disable_dof") {
       ParseAndStoreUint(val, 0u, 1u, bridge.disable_dof);
+    } else if (key == "disable_film_grain") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.disable_film_grain);
     }
     // [image]
     else if (key == "image_grade_enabled") {
@@ -920,6 +923,8 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                 std::memory_order_relaxed);
   bridge.disable_dof.store(defaults.disable_dof.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
+  bridge.disable_film_grain.store(defaults.disable_film_grain.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
   // [image]
   bridge.image_grade_enabled.store(defaults.image_grade_enabled.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
@@ -2177,8 +2182,8 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         ImGui::EndTabItem();
       }
 
-      // ==================== BLUR / DoF ====================
-      if (ImGui::BeginTabItem("Blur / DoF")) {
+      // ==================== MISC EFFECTS ====================
+      if (ImGui::BeginTabItem("Misc Effects")) {
         ImGui::PushID("motion_blur");
         if (ImGui::CollapsingHeader("Motion Blur", ImGuiTreeNodeFlags_DefaultOpen)) {
           bool disable_mb = bridge->disable_motion_blur.load(std::memory_order_relaxed) != 0;
@@ -2212,12 +2217,26 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           }
         }
 
+        if (ImGui::CollapsingHeader("Film Grain", ImGuiTreeNodeFlags_DefaultOpen)) {
+          bool disable_fg = bridge->disable_film_grain.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Disable Film Grain (OldFilm Noise)", &disable_fg)) {
+            bridge->disable_film_grain.store(disable_fg ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Disables the OldFilm film grain overlay (PS c69.z) in HDR_FinalScenePassMulti* "
+                "with mean-exposure compensation (PS c71/c72) to preserve original brightness "
+                "and color grading.");
+          }
+        }
+
         ImGui::Separator();
-        ImGui::Text("Suppressed/Frame: Cam %u | Zoom %u | Sfx %u | DoF %u",
+        ImGui::Text("Suppressed/Frame: Cam %u | Zoom %u | Sfx %u | DoF %u | Grain %u",
                     bridge->motion_blur_draws_suppressed.load(std::memory_order_relaxed),
                     bridge->zoom_blur_draws_suppressed.load(std::memory_order_relaxed),
                     bridge->sfx_blur_draws_suppressed.load(std::memory_order_relaxed),
-                    bridge->dof_draws_suppressed.load(std::memory_order_relaxed));
+                    bridge->dof_draws_suppressed.load(std::memory_order_relaxed),
+                    bridge->film_grain_draws_suppressed.load(std::memory_order_relaxed));
         ImGui::PopID();
         ImGui::EndTabItem();
       }
