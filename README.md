@@ -91,6 +91,17 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
 
 ---
 
+## Development & AI-Assisted Workflow
+
+This project was built collaboratively between a human lead and **Google's Gemini Neon model**, combining FromSoftware-specific reverse-engineering experience with AI-assisted C++ and shader implementation:
+
+- **Direction, Domain Knowledge & Debugging (Human):** Project architecture, visual direction, and day-to-day debugging are driven by hands-on experience with FromSoftware's engines—knowing how their files are structured, how their Xbox 360-era rendering pipelines handle passes, lighting, shadows, and post-processing, and recognizing what looks right or wrong in-game. Every feature is guided, tested live, profiled, and verified manually, with specific technical feedback and visual/frame-level diagnostics steering each fix.
+- **Implementation & Rapid Iteration (Google's Gemini Neon):** The model handles the bulk of the raw code writing—translating specifications and debugging findings into C++, HLSL shaders, ReXGlue SDK patches, D3D12 render hooks, ImGui debug tooling, and launcher/build scripts—allowing complex rendering features and fixes to be prototyped, tested, and refined much faster than writing everything by hand.
+
+In short, nothing here is blind "one-shot" generation: human engine knowledge sets the target and catches edge cases, while the model accelerates the low-level coding required to get there.
+
+---
+
 ## Credits & Licensing
 
 - **ACFA-Recomp** (this repository): **BSD 3-Clause License** — see [LICENSE](LICENSE).
