@@ -5,6 +5,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <objidl.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -61,6 +62,7 @@ enum ControlId : WORD {
   kIdBtnPlay = 1202,
   kIdBtnUpdate = 1203,
   kIdBtnImportSave = 1204,
+  kIdBtnReportBug = 1205,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -84,6 +86,7 @@ constexpr COLORREF kColorDisabledText = RGB(0x62, 0x6E, 0x7E);
 constexpr COLORREF kColorStatusReady = RGB(0x38, 0xC1, 0x72);
 constexpr COLORREF kColorStatusWarn = RGB(0xE5, 0xA9, 0x3B);
 constexpr COLORREF kColorStatusInvalid = RGB(0xE0, 0x52, 0x52);
+constexpr COLORREF kColorUpdateAlert = RGB(0xFF, 0x4D, 0x4D);
 
 // Logical layout constants
 constexpr int kBadgeX = 16;
@@ -115,8 +118,13 @@ constexpr int kCard1H = 136;
 constexpr int kCard2Y = 156;
 constexpr int kCard2H = 294;
 
-constexpr int kActionRowY = 458;
+constexpr int kActionRowY = 470;
 constexpr int kActionRowH = 38;
+
+constexpr int kUpdateBannerX = 420;
+constexpr int kUpdateBannerY = 452;
+constexpr int kUpdateBannerW = 154;
+constexpr int kUpdateBannerH = 16;
 
 constexpr int kGraphicsRowY0 = 188;
 constexpr int kGraphicsRowStep = 31;
@@ -932,6 +940,7 @@ void LauncherWindow::OnCreate() {
     SetUpdateFooterStatus(L"Updated to v" + Utf8ToWide(updated_to_version_) + L" successfully!",
                           -1.0, true);
   }
+  StartBackgroundUpdateCheck();
 }
 
 void LauncherWindow::OnDestroy() {
@@ -1114,6 +1123,8 @@ void LauncherWindow::BuildControls() {
   }
 
   // --- Action Row ---
+  btn_report_bug_ = make_btn(kIdBtnReportBug, L"Report a Bug",
+                             kFooterPillX, kActionRowY, 132, kActionRowH);
   btn_update_ = make_btn(kIdBtnUpdate, L"Check for Updates", 426, kActionRowY, 142, kActionRowH);
   btn_save_ = make_btn(kIdBtnSave, L"Save Config", 576, kActionRowY, 108, kActionRowH);
   btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 692, kActionRowY, 212, kActionRowH);
@@ -1123,6 +1134,9 @@ void LauncherWindow::BuildControls() {
                               kSavePillX + kSavePillW - 134, kSavePillY + 7, 126, 30);
 
   if (tooltip_hwnd_) {
+    AddControlTooltip(
+        btn_report_bug_,
+        L"Opens the GitHub Issues page (fromsoftserve/ACFA-Recomp) in your browser to report a bug.");
     AddControlTooltip(
         btn_update_,
         L"Checks GitHub Releases (fromsoftserve/ACFA-Recomp) for a newer version.\n"
@@ -1471,6 +1485,10 @@ void LauncherWindow::InvalidateCard1Status() {
   InvalidateRectLogical(440, 34, 454, 40);
 }
 
+void LauncherWindow::InvalidateUpdateBanner() {
+  InvalidateRectLogical(kUpdateBannerX, kUpdateBannerY, kUpdateBannerW, kUpdateBannerH);
+}
+
 void LauncherWindow::InvalidateRectLogical(int x, int y, int w, int h) {
   if (!hwnd_) {
     return;
@@ -1561,6 +1579,20 @@ void LauncherWindow::OnPaint() {
   RECT save_l2_rc = ScaleRect(kSavePillX + 12, kSavePillY + 22, kSavePillW - 154, 16);
   DrawTextW(mem_dc, save_status_line2_.c_str(), -1, &save_l2_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+  // --- Red Alert Banner Above "Check for Updates" ---
+  if (has_new_version_available_) {
+    SelectObject(mem_dc, font_subtitle_);
+    RECT alert_rc =
+        ScaleRect(kUpdateBannerX, kUpdateBannerY, kUpdateBannerW, kUpdateBannerH);
+    RECT shadow_rc{alert_rc.left + 1, alert_rc.top + 1, alert_rc.right + 1, alert_rc.bottom + 1};
+    SetTextColor(mem_dc, RGB(0x0B, 0x0E, 0x13));
+    DrawTextW(mem_dc, L"There is a new version!", -1, &shadow_rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(mem_dc, kColorUpdateAlert);
+    DrawTextW(mem_dc, L"There is a new version!", -1, &alert_rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+  }
 
   BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
   SelectObject(mem_dc, old_bmp);
@@ -1748,6 +1780,9 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       break;
     case kIdBtnImportSave:
       OnImportSave();
+      break;
+    case kIdBtnReportBug:
+      OnReportBug();
       break;
     case kIdBtnPlay:
       OnPlay();
@@ -1957,6 +1992,29 @@ void LauncherWindow::OnExtractComplete(const ExtractResult& result) {
   }
 }
 
+void LauncherWindow::StartBackgroundUpdateCheck() {
+  if (is_extracting_ || is_checking_update_ || is_auto_checking_update_ ||
+      is_downloading_update_ || is_unpacking_update_) {
+    return;
+  }
+
+  is_auto_checking_update_ = true;
+  HWND target_hwnd = hwnd_;
+  const bool started = updater_.StartCheck(
+      GetGitHubRepoSlug(), GetCurrentLauncherVersionString(),
+      [target_hwnd](const UpdateCheckResult& result) {
+        auto* copy = new UpdateCheckResult(result);
+        if (!PostMessageW(target_hwnd, kMsgUpdateCheckComplete, 0,
+                          reinterpret_cast<LPARAM>(copy))) {
+          delete copy;
+        }
+      });
+
+  if (!started) {
+    is_auto_checking_update_ = false;
+  }
+}
+
 void LauncherWindow::OnCheckOrCancelUpdate() {
   if (is_downloading_update_) {
     updater_.Cancel();
@@ -1964,6 +2022,14 @@ void LauncherWindow::OnCheckOrCancelUpdate() {
     return;
   }
   if (is_extracting_ || is_checking_update_ || is_unpacking_update_) {
+    return;
+  }
+  if (is_auto_checking_update_) {
+    // Promote the in-flight silent startup check to a manual check so we don't spawn a second thread.
+    is_auto_checking_update_ = false;
+    is_checking_update_ = true;
+    SetUpdateFooterStatus(L"Checking GitHub for updates...", -1.0, false);
+    RefreshInteractiveControlStates();
     return;
   }
 
@@ -2376,7 +2442,18 @@ bool LauncherWindow::ShowUpdateAvailableDialog(const UpdateCheckResult& result) 
 }
 
 void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
+  const bool was_auto_check = is_auto_checking_update_ && !is_checking_update_;
+  is_auto_checking_update_ = false;
   is_checking_update_ = false;
+
+  if (was_auto_check) {
+    if (result.ok && result.update_available) {
+      has_new_version_available_ = true;
+      InvalidateUpdateBanner();
+    }
+    return;
+  }
+
   RefreshInteractiveControlStates();
 
   if (!result.ok) {
@@ -2389,6 +2466,10 @@ void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
   }
 
   if (!result.update_available) {
+    if (has_new_version_available_) {
+      has_new_version_available_ = false;
+      InvalidateUpdateBanner();
+    }
     const std::wstring ver_w = Utf8ToWide(result.current_version);
     SetUpdateFooterStatus(L"Up to date (v" + ver_w + L")", -1.0, true);
     const std::wstring msg =
@@ -2397,6 +2478,9 @@ void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
     MessageBoxW(hwnd_, msg.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
     return;
   }
+
+  has_new_version_available_ = true;
+  InvalidateUpdateBanner();
 
   const std::wstring new_tag_w = Utf8ToWide(result.release.tag_name);
   if (result.release.selected_asset.download_url.empty()) {
@@ -2730,6 +2814,21 @@ void LauncherWindow::OnPlay() {
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   PostQuitMessage(0);
+}
+
+void LauncherWindow::OnReportBug() {
+#ifdef ACFA_GITHUB_REPO_STR
+  const std::string repo_slug = ACFA_GITHUB_REPO_STR;
+#else
+  const std::string repo_slug = "fromsoftserve/ACFA-Recomp";
+#endif
+  const std::wstring url = L"https://github.com/" + Utf8ToWide(repo_slug) + L"/issues";
+  const HINSTANCE res = ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  if (reinterpret_cast<INT_PTR>(res) <= 32) {
+    const std::wstring msg =
+        L"Could not open your web browser automatically.\n\nPlease visit:\n" + url;
+    MessageBoxW(hwnd_, msg.c_str(), L"Report a Bug", MB_OK | MB_ICONWARNING);
+  }
 }
 
 }  // namespace acfa_launcher

@@ -86,10 +86,13 @@ class LauncherWindow {
   void OnBrowseIso();
   void OnBrowseFolder();
   void OnExtractOrCancel();
+  void StartBackgroundUpdateCheck();
   void OnCheckOrCancelUpdate();
   bool ShowUpdateAvailableDialog(const UpdateCheckResult& result);
+  void InvalidateUpdateBanner();
   void OnSaveConfig();
   void OnImportSave();
+  void OnReportBug();
   void OnPlay();
 
   bool SaveCurrentSettings(std::string* error_out);
@@ -148,6 +151,7 @@ class LauncherWindow {
   HWND btn_save_ = nullptr;
   HWND btn_play_ = nullptr;
   HWND btn_import_save_ = nullptr;
+  HWND btn_report_bug_ = nullptr;
 
   // Hover state tracking for owner-drawn buttons
   HWND hovered_button_ = nullptr;
@@ -165,6 +169,8 @@ class LauncherWindow {
   bool updating_path_text_ = false;
   bool is_extracting_ = false;
   bool is_checking_update_ = false;
+  bool is_auto_checking_update_ = false;
+  bool has_new_version_available_ = false;
   bool is_downloading_update_ = false;
   bool is_unpacking_update_ = false;
   double update_progress_fraction_ = -1.0;
