@@ -93,6 +93,9 @@ class LauncherWindow {
   void OnSaveConfig();
   void OnImportSave();
   void OnReportBug();
+  void OnOpenPatreon();
+  void OnOpenKofi();
+  void OpenExternalUrl(const std::wstring& url, const wchar_t* dialog_title);
   void OnPlay();
 
   bool SaveCurrentSettings(std::string* error_out);
@@ -152,6 +155,8 @@ class LauncherWindow {
   HWND btn_play_ = nullptr;
   HWND btn_import_save_ = nullptr;
   HWND btn_report_bug_ = nullptr;
+  HWND btn_patreon_ = nullptr;
+  HWND btn_kofi_ = nullptr;
 
   // Hover state tracking for owner-drawn buttons
   HWND hovered_button_ = nullptr;

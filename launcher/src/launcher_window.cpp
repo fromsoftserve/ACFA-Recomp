@@ -63,6 +63,8 @@ enum ControlId : WORD {
   kIdBtnUpdate = 1203,
   kIdBtnImportSave = 1204,
   kIdBtnReportBug = 1205,
+  kIdBtnPatreon = 1206,
+  kIdBtnKofi = 1207,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -219,6 +221,123 @@ void DrawFilledCircle(HDC hdc, int cx, int cy, int r, COLORREF color) {
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
   Gdiplus::SolidBrush brush(ToGdipColor(color, 255));
   g.FillEllipse(&brush, cx - r, cy - r, r * 2, r * 2);
+}
+
+void DrawPatreonLogo(Gdiplus::Graphics& g,
+                     Gdiplus::REAL x,
+                     Gdiplus::REAL y,
+                     Gdiplus::REAL size,
+                     const Gdiplus::Color& color) {
+  const Gdiplus::REAL s = size / 24.0f;
+  auto px = [x, s](Gdiplus::REAL v) { return x + v * s; };
+  auto py = [y, s](Gdiplus::REAL v) { return y + v * s; };
+
+  Gdiplus::GraphicsPath path;
+  path.StartFigure();
+  path.AddBezier(px(22.957f), py(7.210f), px(22.953f), py(4.146f), px(20.566f), py(1.634f),
+                 px(17.766f), py(0.728f));
+  path.AddBezier(px(17.766f), py(0.728f), px(14.288f), py(-0.397f), px(9.702f), py(-0.234f),
+                 px(6.382f), py(1.332f));
+  path.AddBezier(px(6.382f), py(1.332f), px(2.357f), py(3.231f), px(1.093f), py(7.391f),
+                 px(1.046f), py(11.540f));
+  path.AddBezier(px(1.046f), py(11.540f), px(1.007f), py(14.951f), px(1.348f), py(23.936f),
+                 px(6.415f), py(24.000f));
+  path.AddBezier(px(6.415f), py(24.000f), px(10.180f), py(24.047f), px(10.741f), py(19.196f),
+                 px(12.483f), py(16.859f));
+  path.AddBezier(px(12.483f), py(16.859f), px(13.723f), py(15.197f), px(15.319f), py(14.727f),
+                 px(17.284f), py(14.241f));
+  path.AddBezier(px(17.284f), py(14.241f), px(20.660f), py(13.405f), px(22.962f), py(10.740f),
+                 px(22.957f), py(7.210f));
+  path.CloseFigure();
+
+  Gdiplus::SolidBrush brush(color);
+  g.FillPath(&brush, &path);
+}
+
+void DrawKofiLogo(Gdiplus::Graphics& g,
+                  Gdiplus::REAL x,
+                  Gdiplus::REAL y,
+                  Gdiplus::REAL w,
+                  Gdiplus::REAL h,
+                  const Gdiplus::Color& cup_color,
+                  const Gdiplus::Color& heart_color) {
+  constexpr Gdiplus::REAL kSrcMinX = 1.949f;
+  constexpr Gdiplus::REAL kSrcMinY = 4.662f;
+  constexpr Gdiplus::REAL kSrcW = 20.103f;
+  constexpr Gdiplus::REAL kSrcH = 14.675f;
+  const Gdiplus::REAL scale = std::min(w / kSrcW, h / kSrcH);
+  const Gdiplus::REAL ox = x + (w - kSrcW * scale) * 0.5f - kSrcMinX * scale;
+  const Gdiplus::REAL oy = y + (h - kSrcH * scale) * 0.5f - kSrcMinY * scale;
+  auto px = [ox, scale](Gdiplus::REAL v) { return ox + v * scale; };
+  auto py = [oy, scale](Gdiplus::REAL v) { return oy + v * scale; };
+
+  Gdiplus::GraphicsPath cup_path(Gdiplus::FillModeAlternate);
+  // Figure 1: mug + handle outer silhouette.
+  cup_path.StartFigure();
+  cup_path.AddBezier(px(11.351f), py(4.662f), px(15.559f), py(4.662f), px(16.441f), py(4.714f),
+                     px(17.922f), py(4.844f));
+  cup_path.AddBezier(px(17.922f), py(4.844f), px(20.546f), py(5.155f), px(22.052f), py(6.428f),
+                     px(22.052f), py(8.844f));
+  cup_path.AddLine(px(22.052f), py(8.844f), px(22.052f), py(9.234f));
+  cup_path.AddBezier(px(22.052f), py(9.234f), px(22.052f), py(11.390f), px(20.260f), py(13.078f),
+                     px(18.182f), py(13.078f));
+  cup_path.AddLine(px(18.182f), py(13.078f), px(17.247f), py(13.078f));
+  cup_path.AddLine(px(17.247f), py(13.078f), px(17.091f), py(13.727f));
+  cup_path.AddBezier(px(17.091f), py(13.727f), px(16.883f), py(14.740f), px(16.494f), py(15.545f),
+                     px(16.052f), py(16.273f));
+  cup_path.AddBezier(px(16.052f), py(16.273f), px(15.143f), py(17.701f), px(13.507f), py(19.337f),
+                     px(10.130f), py(19.337f));
+  cup_path.AddLine(px(10.130f), py(19.337f), px(9.325f), py(19.337f));
+  cup_path.AddBezier(px(9.325f), py(19.337f), px(6.754f), py(19.337f), px(4.494f), py(18.454f),
+                     px(3.247f), py(16.142f));
+  cup_path.AddBezier(px(3.247f), py(16.142f), px(2.157f), py(14.142f), px(1.949f), py(11.987f),
+                     px(1.949f), py(8.636f));
+  cup_path.AddBezier(px(1.949f), py(8.636f), px(1.949f), py(6.455f), px(2.806f), py(5.234f),
+                     px(4.961f), py(4.922f));
+  cup_path.AddBezier(px(4.961f), py(4.922f), px(6.494f), py(4.689f), px(8.520f), py(4.662f),
+                     px(11.351f), py(4.662f));
+  cup_path.CloseFigure();
+
+  // Figure 2: handle cutout hole.
+  cup_path.StartFigure();
+  cup_path.AddBezier(px(17.898f), py(6.949f), px(17.482f), py(6.949f), px(17.248f), py(7.183f),
+                     px(17.248f), py(7.495f));
+  cup_path.AddLine(px(17.248f), py(7.495f), px(17.248f), py(10.430f));
+  cup_path.AddBezier(px(17.248f), py(10.430f), px(17.248f), py(10.741f), px(17.482f), py(10.975f),
+                     px(17.898f), py(10.975f));
+  cup_path.AddBezier(px(17.898f), py(10.975f), px(19.222f), py(10.975f), px(19.949f), py(10.221f),
+                     px(19.949f), py(8.975f));
+  cup_path.AddBezier(px(19.949f), py(8.975f), px(19.949f), py(7.729f), px(19.222f), py(6.949f),
+                     px(17.898f), py(6.949f));
+  cup_path.CloseFigure();
+
+  Gdiplus::SolidBrush cup_brush(cup_color);
+  g.FillPath(&cup_brush, &cup_path);
+
+  Gdiplus::GraphicsPath heart_path;
+  heart_path.StartFigure();
+  heart_path.AddBezier(px(7.507f), py(7.131f), px(5.689f), py(7.131f), px(4.494f), py(8.611f),
+                       px(4.494f), py(10.273f));
+  heart_path.AddBezier(px(4.494f), py(10.273f), px(4.494f), py(11.806f), px(5.352f), py(13.130f),
+                       px(6.443f), py(14.170f));
+  heart_path.AddBezier(px(6.443f), py(14.170f), px(7.170f), py(14.871f), px(8.313f), py(15.599f),
+                       px(9.092f), py(16.066f));
+  heart_path.AddBezier(px(9.092f), py(16.066f), px(9.556f), py(16.343f), px(10.135f), py(16.343f),
+                       px(10.599f), py(16.066f));
+  heart_path.AddBezier(px(10.599f), py(16.066f), px(11.379f), py(15.599f), px(12.521f), py(14.871f),
+                       px(13.222f), py(14.170f));
+  heart_path.AddBezier(px(13.222f), py(14.170f), px(14.339f), py(13.131f), px(15.196f), py(11.806f),
+                       px(15.196f), py(10.273f));
+  heart_path.AddBezier(px(15.196f), py(10.273f), px(15.196f), py(8.611f), px(13.949f), py(7.131f),
+                       px(12.157f), py(7.131f));
+  heart_path.AddBezier(px(12.157f), py(7.131f), px(11.092f), py(7.131f), px(10.365f), py(7.676f),
+                       px(9.819f), py(8.429f));
+  heart_path.AddBezier(px(9.819f), py(8.429f), px(9.326f), py(7.676f), px(8.573f), py(7.131f),
+                       px(7.507f), py(7.131f));
+  heart_path.CloseFigure();
+
+  Gdiplus::SolidBrush heart_brush(heart_color);
+  g.FillPath(&heart_brush, &heart_path);
 }
 
 void AddComboItem(HWND combo, const wchar_t* text) {
@@ -1125,6 +1244,10 @@ void LauncherWindow::BuildControls() {
   // --- Action Row ---
   btn_report_bug_ = make_btn(kIdBtnReportBug, L"Report a Bug",
                              kFooterPillX, kActionRowY, 132, kActionRowH);
+  btn_patreon_ = make_btn(kIdBtnPatreon, L"Patreon",
+                          kFooterPillX + 140, kActionRowY, 125, kActionRowH);
+  btn_kofi_ = make_btn(kIdBtnKofi, L"Ko-fi",
+                       kFooterPillX + 273, kActionRowY, 125, kActionRowH);
   btn_update_ = make_btn(kIdBtnUpdate, L"Check for Updates", 426, kActionRowY, 142, kActionRowH);
   btn_save_ = make_btn(kIdBtnSave, L"Save Config", 576, kActionRowY, 108, kActionRowH);
   btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 692, kActionRowY, 212, kActionRowH);
@@ -1137,6 +1260,12 @@ void LauncherWindow::BuildControls() {
     AddControlTooltip(
         btn_report_bug_,
         L"Opens the GitHub Issues page (fromsoftserve/ACFA-Recomp) in your browser to report a bug.");
+    AddControlTooltip(
+        btn_patreon_,
+        L"Support development on Patreon (https://www.patreon.com/c/fromsoftserve).");
+    AddControlTooltip(
+        btn_kofi_,
+        L"Support development on Ko-fi (https://ko-fi.com/fromsoftserve).");
     AddControlTooltip(
         btn_update_,
         L"Checks GitHub Releases (fromsoftserve/ACFA-Recomp) for a newer version.\n"
@@ -1715,6 +1844,52 @@ void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
                          static_cast<Gdiplus::REAL>(Scale(7)), fill, border, 1.0f);
 
   std::wstring label = GetControlText(dis->hwndItem);
+  const bool is_patreon = (dis->CtlID == kIdBtnPatreon);
+  const bool is_kofi = (dis->CtlID == kIdBtnKofi);
+  if (is_patreon || is_kofi) {
+    SIZE text_sz{};
+    HGDIOBJ old_font = SelectObject(hdc, font_button_);
+    GetTextExtentPoint32W(hdc, label.c_str(), static_cast<int>(label.size()), &text_sz);
+    SelectObject(hdc, old_font);
+
+    const int icon_w = Scale(is_patreon ? 15 : 19);
+    const int icon_h = Scale(is_patreon ? 15 : 14);
+    const int gap = Scale(7);
+    const int total_w = icon_w + gap + text_sz.cx;
+    const int start_x = rc.left + std::max(Scale(6), (w - total_w) / 2);
+    const Gdiplus::REAL icon_x = static_cast<Gdiplus::REAL>(start_x);
+    const Gdiplus::REAL icon_y =
+        static_cast<Gdiplus::REAL>(rc.top) + (static_cast<Gdiplus::REAL>(h - icon_h)) * 0.5f;
+
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    if (is_patreon) {
+      const Gdiplus::Color patreon_color =
+          is_disabled ? ToGdipColor(kColorDisabledText, 255)
+                      : (is_hovered ? Gdiplus::Color(255, 0xFF, 0x57, 0x61)
+                                    : Gdiplus::Color(255, 0xFF, 0x42, 0x4D));
+      DrawPatreonLogo(g, icon_x, icon_y, static_cast<Gdiplus::REAL>(icon_w), patreon_color);
+    } else {
+      const Gdiplus::Color cup_color =
+          is_disabled ? ToGdipColor(kColorDisabledText, 255)
+                      : Gdiplus::Color(255, 0xFF, 0xFF, 0xFF);
+      const Gdiplus::Color heart_color =
+          is_disabled ? ToGdipColor(kColorDisabledText, 255)
+                      : (is_hovered ? Gdiplus::Color(255, 0xFF, 0x70, 0x6D)
+                                    : Gdiplus::Color(255, 0xFF, 0x5E, 0x5B));
+      DrawKofiLogo(g, icon_x, icon_y, static_cast<Gdiplus::REAL>(icon_w),
+                   static_cast<Gdiplus::REAL>(icon_h), cup_color, heart_color);
+    }
+
+    RECT text_rc{start_x + icon_w + gap, rc.top, rc.right - Scale(4), rc.bottom};
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_color);
+    old_font = SelectObject(hdc, font_button_);
+    DrawTextW(hdc, label.c_str(), -1, &text_rc,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+    return;
+  }
+
   SetBkMode(hdc, TRANSPARENT);
   SetTextColor(hdc, text_color);
   HGDIOBJ old_font = SelectObject(hdc, is_play ? font_play_ : font_button_);
@@ -1783,6 +1958,12 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       break;
     case kIdBtnReportBug:
       OnReportBug();
+      break;
+    case kIdBtnPatreon:
+      OnOpenPatreon();
+      break;
+    case kIdBtnKofi:
+      OnOpenKofi();
       break;
     case kIdBtnPlay:
       OnPlay();
@@ -2816,6 +2997,15 @@ void LauncherWindow::OnPlay() {
   PostQuitMessage(0);
 }
 
+void LauncherWindow::OpenExternalUrl(const std::wstring& url, const wchar_t* dialog_title) {
+  const HINSTANCE res = ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  if (reinterpret_cast<INT_PTR>(res) <= 32) {
+    const std::wstring msg =
+        L"Could not open your web browser automatically.\n\nPlease visit:\n" + url;
+    MessageBoxW(hwnd_, msg.c_str(), dialog_title, MB_OK | MB_ICONWARNING);
+  }
+}
+
 void LauncherWindow::OnReportBug() {
 #ifdef ACFA_GITHUB_REPO_STR
   const std::string repo_slug = ACFA_GITHUB_REPO_STR;
@@ -2823,12 +3013,15 @@ void LauncherWindow::OnReportBug() {
   const std::string repo_slug = "fromsoftserve/ACFA-Recomp";
 #endif
   const std::wstring url = L"https://github.com/" + Utf8ToWide(repo_slug) + L"/issues";
-  const HINSTANCE res = ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-  if (reinterpret_cast<INT_PTR>(res) <= 32) {
-    const std::wstring msg =
-        L"Could not open your web browser automatically.\n\nPlease visit:\n" + url;
-    MessageBoxW(hwnd_, msg.c_str(), L"Report a Bug", MB_OK | MB_ICONWARNING);
-  }
+  OpenExternalUrl(url, L"Report a Bug");
+}
+
+void LauncherWindow::OnOpenPatreon() {
+  OpenExternalUrl(L"https://www.patreon.com/c/fromsoftserve", L"Patreon");
+}
+
+void LauncherWindow::OnOpenKofi() {
+  OpenExternalUrl(L"https://ko-fi.com/fromsoftserve", L"Ko-fi");
 }
 
 }  // namespace acfa_launcher
