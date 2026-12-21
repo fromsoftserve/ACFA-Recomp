@@ -91,6 +91,19 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
 
 ---
 
+## Frequently Asked Questions (FAQ)
+
+### Are you planning on making any gameplay changes?
+No gameplay changes will be made at all. If you heard from someone that I am thinking of making those changes or have made those changes, that is a lie. That's why this project is open source, so you can check the code yourself and see that no, I'm not making any gameplay changes at all.
+
+### Is this one of those "native ports" that is actually just an emulator shoved into a container and then essentially specialized for that game?
+No. This is purely based on the Recomp framework (ReXGlue), and that's it.
+
+### Is this related to or a fork of the Armored Core Re-Answered Recomp project?
+No. This project was started with just the Recomp framework (ReXGlue), fresh, and that's it.
+
+---
+
 ## Development & AI-Assisted Workflow
 
 This project was built collaboratively between a human lead and **Google's Gemini Neon model**, combining FromSoftware-specific reverse-engineering experience with AI-assisted C++ and shader implementation:
