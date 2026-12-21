@@ -2430,6 +2430,16 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                                 bridge->perf_last_rb_w.load(std::memory_order_relaxed),
                                 bridge->perf_last_rb_h.load(std::memory_order_relaxed));
           }
+          if (bridge->pso_cache_active.load(std::memory_order_relaxed) != 0) {
+            const uint32_t pso_hits = bridge->pso_cache_hits.load(std::memory_order_relaxed);
+            const uint32_t pso_misses = bridge->pso_cache_misses.load(std::memory_order_relaxed);
+            const uint32_t pso_stored = bridge->pso_cache_stored.load(std::memory_order_relaxed);
+            const double pso_mb =
+                static_cast<double>(bridge->pso_cache_file_bytes.load(std::memory_order_relaxed)) /
+                (1024.0 * 1024.0);
+            ImGui::Text("PSO Library: Active | Hits: %u | Compiled: %u | New Stored: %u (%.2f MB)",
+                        pso_hits, pso_misses, pso_stored, pso_mb);
+          }
 
           // Automatic bottleneck warnings
           const ImVec4 warn_col(1.0f, 0.65f, 0.20f, 1.0f);
