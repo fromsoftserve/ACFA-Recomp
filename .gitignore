@@ -27,6 +27,7 @@ config/acfa_f6_settings.ini
 
 # Local agent rules, release staging, official artwork, and archives
 .agents/
+AGENTS.md
 dist/
 launcher/assets/
 *.zip

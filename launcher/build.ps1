@@ -2,7 +2,9 @@ param(
     [ValidateSet("Debug", "RelWithDebInfo", "Release")]
     [string]$Config = "Release",
 
-    [switch]$RunTests = $true
+    [switch]$RunTests = $true,
+
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -92,8 +94,11 @@ else {
 
 Push-Location $LauncherRoot
 try {
-    cmake -S $LauncherRoot -B $BuildDir -G "Ninja Multi-Config" `
-        "-DCMAKE_CXX_COMPILER=$ClangCxx"
+    $CmakeConfigureArgs = @("-S", $LauncherRoot, "-B", $BuildDir, "-G", "Ninja Multi-Config", "-DCMAKE_CXX_COMPILER=$ClangCxx")
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $CmakeConfigureArgs += "-DACFA_LAUNCHER_VERSION=$Version"
+    }
+    cmake @CmakeConfigureArgs
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

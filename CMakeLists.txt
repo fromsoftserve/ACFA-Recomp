@@ -23,13 +23,16 @@ add_library(acfa_common OBJECT ${ACFA_HOST_SOURCES})
 rexglue_setup_host_library(acfa_common)
 
 if (WIN32)
-  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp)
+  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp src/acfa_save_paths.cpp)
 else ()
-  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp)
+  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp src/acfa_save_paths.cpp)
 endif ()
 
 rexglue_setup_target(acfa)
 target_link_libraries(acfa PRIVATE acfa_common)
+if (WIN32)
+  target_link_libraries(acfa PRIVATE shell32 ole32 advapi32)
+endif ()
 
 add_custom_command(TARGET acfa POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different

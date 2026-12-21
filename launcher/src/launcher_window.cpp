@@ -1,5 +1,7 @@
 #include "launcher_window.h"
 
+#include "acfa_save_paths.h"
+
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <objidl.h>
@@ -30,6 +32,9 @@ constexpr int kClientLogicalH = 574;
 
 constexpr UINT kMsgExtractProgress = WM_APP + 1;
 constexpr UINT kMsgExtractComplete = WM_APP + 2;
+constexpr UINT kMsgUpdateCheckComplete = WM_APP + 3;
+constexpr UINT kMsgUpdateProgress = WM_APP + 4;
+constexpr UINT kMsgUpdatePrepareComplete = WM_APP + 5;
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeFallback = 19;
@@ -54,6 +59,8 @@ enum ControlId : WORD {
   kIdCheckVolfog = 1110,
   kIdBtnSave = 1201,
   kIdBtnPlay = 1202,
+  kIdBtnUpdate = 1203,
+  kIdBtnImportSave = 1204,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -96,6 +103,11 @@ constexpr int kFooterPillH = 44;
 
 constexpr int kRightColX = 426;
 constexpr int kRightColW = 478;
+
+constexpr int kSavePillX = kRightColX;
+constexpr int kSavePillY = kFooterPillY;
+constexpr int kSavePillW = kRightColW;
+constexpr int kSavePillH = kFooterPillH;
 
 constexpr int kCard1Y = 12;
 constexpr int kCard1H = 136;
@@ -163,7 +175,7 @@ void BuildRoundedRectPath(Gdiplus::GraphicsPath& path,
                           Gdiplus::REAL w,
                           Gdiplus::REAL h,
                           Gdiplus::REAL r) {
-  const Gdiplus::REAL d = std::min({r * 2.0f, w, h});
+  const Gdiplus::REAL d = (std::min)(r * 2.0f, (std::min)(w, h));
   if (d <= 0.0f) {
     path.AddRectangle(Gdiplus::RectF(x, y, w, h));
     return;
@@ -245,6 +257,9 @@ std::wstring FormatWin32Error(DWORD code) {
 LauncherWindow::~LauncherWindow() {
   if (extractor_.IsRunning()) {
     extractor_.Cancel();
+  }
+  if (updater_.IsBusy()) {
+    updater_.Cancel();
   }
   DestroyResources();
 }
@@ -514,6 +529,15 @@ void LauncherWindow::CreateCompositedBackground() {
                          Gdiplus::Color(188, 14, 18, 24),
                          Gdiplus::Color(100, 62, 74, 92), 1.0f);
 
+  // --- Bottom-Right Compact Save Data Pill ---
+  FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(kSavePillX)),
+                         static_cast<Gdiplus::REAL>(Scale(kSavePillY)),
+                         static_cast<Gdiplus::REAL>(Scale(kSavePillW)),
+                         static_cast<Gdiplus::REAL>(Scale(kSavePillH)),
+                         static_cast<Gdiplus::REAL>(Scale(8)),
+                         Gdiplus::Color(188, 14, 18, 24),
+                         Gdiplus::Color(100, 62, 74, 92), 1.0f);
+
   // --- Card 1: GAME FILES ---
   FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(kRightColX)),
                          static_cast<Gdiplus::REAL>(Scale(kCard1Y)),
@@ -556,9 +580,17 @@ void LauncherWindow::CreateCompositedBackground() {
   // Badge label
   SelectObject(composited_bg_dc_, font_section_);
   SetTextColor(composited_bg_dc_, kColorText);
-  RECT badge_rc = ScaleRect(kBadgeX + 12, kBadgeY, kBadgeW - 18, kBadgeH);
+  RECT badge_rc = ScaleRect(kBadgeX + 12, kBadgeY, kBadgeW - 76, kBadgeH);
   DrawTextW(composited_bg_dc_, L"AC: FOR ANSWER PC REMASTER LAUNCHER", -1, &badge_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+  // Version tag right-aligned inside badge
+  SelectObject(composited_bg_dc_, font_small_);
+  SetTextColor(composited_bg_dc_, kColorAccent);
+  const std::wstring ver_label = L"v" + Utf8ToWide(GetCurrentLauncherVersionString());
+  RECT ver_rc = ScaleRect(kBadgeX + 12, kBadgeY, kBadgeW - 24, kBadgeH);
+  DrawTextW(composited_bg_dc_, ver_label.c_str(), -1, &ver_rc,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
   // Credits card header & rows
   SelectObject(composited_bg_dc_, font_section_);
@@ -823,6 +855,30 @@ LRESULT LauncherWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     }
 
+    case kMsgUpdateCheckComplete: {
+      std::unique_ptr<UpdateCheckResult> result(reinterpret_cast<UpdateCheckResult*>(lparam));
+      if (result) {
+        OnUpdateCheckComplete(*result);
+      }
+      return 0;
+    }
+
+    case kMsgUpdateProgress: {
+      std::unique_ptr<DownloadProgress> progress(reinterpret_cast<DownloadProgress*>(lparam));
+      if (progress) {
+        OnUpdateProgress(*progress);
+      }
+      return 0;
+    }
+
+    case kMsgUpdatePrepareComplete: {
+      std::unique_ptr<UpdatePrepareResult> result(reinterpret_cast<UpdatePrepareResult*>(lparam));
+      if (result) {
+        OnUpdatePrepareComplete(*result);
+      }
+      return 0;
+    }
+
     default:
       break;
   }
@@ -870,11 +926,20 @@ void LauncherWindow::OnCreate() {
   ApplySettingsToControls(settings_);
   UpdateFooterSummary();
   RefreshValidation();
+  central_user_root_ = acfa::GetCentralUserRoot();
+  RefreshSaveStatus(/*attempt_auto_migrate=*/true);
+  if (!updated_to_version_.empty()) {
+    SetUpdateFooterStatus(L"Updated to v" + Utf8ToWide(updated_to_version_) + L" successfully!",
+                          -1.0, true);
+  }
 }
 
 void LauncherWindow::OnDestroy() {
   if (extractor_.IsRunning()) {
     extractor_.Cancel();
+  }
+  if (updater_.IsBusy()) {
+    updater_.Cancel();
   }
   DestroyResources();
 }
@@ -1049,8 +1114,24 @@ void LauncherWindow::BuildControls() {
   }
 
   // --- Action Row ---
-  btn_save_ = make_btn(kIdBtnSave, L"Save Config", 426, kActionRowY, 152, kActionRowH);
-  btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 588, kActionRowY, 316, kActionRowH);
+  btn_update_ = make_btn(kIdBtnUpdate, L"Check for Updates", 426, kActionRowY, 142, kActionRowH);
+  btn_save_ = make_btn(kIdBtnSave, L"Save Config", 576, kActionRowY, 108, kActionRowH);
+  btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 692, kActionRowY, 212, kActionRowH);
+
+  // --- Save Data Pill Button ---
+  btn_import_save_ = make_btn(kIdBtnImportSave, L"Import Save...",
+                              kSavePillX + kSavePillW - 134, kSavePillY + 7, 126, 30);
+
+  if (tooltip_hwnd_) {
+    AddControlTooltip(
+        btn_update_,
+        L"Checks GitHub Releases (fromsoftserve/ACFA-Recomp) for a newer version.\n"
+        L"Downloads, unpacks, and relaunches automatically while preserving your config and saves.");
+    AddControlTooltip(
+        btn_import_save_,
+        L"Import an existing save from an earlier ACFA-Recomp build folder, its 'user' folder, or a save folder.\n"
+        L"Saves are stored centrally in %APPDATA%\\ACFA-Recomp\\user.");
+  }
 }
 
 void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
@@ -1302,35 +1383,79 @@ void LauncherWindow::RefreshExtractButtonState() {
   if (!btn_extract_) {
     return;
   }
+  const bool update_busy = is_checking_update_ || is_downloading_update_ || is_unpacking_update_;
   if (is_extracting_) {
     SetWindowTextW(btn_extract_, L"Cancel Extract");
     EnableWindow(btn_extract_, TRUE);
   } else {
     SetWindowTextW(btn_extract_, L"Extract ISO...");
-    const bool can_extract = validation_.valid && validation_.IsDiscImage() && rexglue_exe_exists_;
+    const bool can_extract =
+        !update_busy && validation_.valid && validation_.IsDiscImage() && rexglue_exe_exists_;
     EnableWindow(btn_extract_, can_extract ? TRUE : FALSE);
   }
   InvalidateRect(btn_extract_, nullptr, FALSE);
 }
 
+void LauncherWindow::RefreshInteractiveControlStates() {
+  const bool update_busy = is_checking_update_ || is_downloading_update_ || is_unpacking_update_;
+  const bool any_busy = is_extracting_ || update_busy;
+
+  auto set_enabled = [](HWND h, bool enabled) {
+    if (h) {
+      EnableWindow(h, enabled ? TRUE : FALSE);
+      InvalidateRect(h, nullptr, FALSE);
+    }
+  };
+
+  set_enabled(edit_game_path_, !any_busy);
+  set_enabled(btn_browse_iso_, !any_busy);
+  set_enabled(btn_browse_folder_, !any_busy);
+  set_enabled(combo_resolution_, !any_busy);
+  set_enabled(combo_aa_, !any_busy);
+  set_enabled(combo_ao_, !any_busy);
+  set_enabled(combo_shading_, !any_busy);
+  set_enabled(combo_shadow_res_, !any_busy);
+  set_enabled(combo_dof_, !any_busy);
+  set_enabled(combo_aniso_, !any_busy);
+  set_enabled(check_vsync_, !any_busy);
+  set_enabled(check_pcss_, !any_busy);
+  set_enabled(check_volfog_, !any_busy);
+  set_enabled(btn_save_, !any_busy);
+  set_enabled(btn_import_save_, !any_busy);
+  set_enabled(btn_play_, !any_busy);
+
+  if (btn_update_) {
+    if (is_checking_update_) {
+      SetWindowTextW(btn_update_, L"Checking...");
+      EnableWindow(btn_update_, FALSE);
+    } else if (is_downloading_update_) {
+      SetWindowTextW(btn_update_, L"Cancel Update");
+      EnableWindow(btn_update_, TRUE);
+    } else if (is_unpacking_update_) {
+      SetWindowTextW(btn_update_, L"Unpacking...");
+      EnableWindow(btn_update_, FALSE);
+    } else {
+      SetWindowTextW(btn_update_, L"Check for Updates");
+      EnableWindow(btn_update_, is_extracting_ ? FALSE : TRUE);
+    }
+    InvalidateRect(btn_update_, nullptr, FALSE);
+  }
+
+  RefreshExtractButtonState();
+}
+
 void LauncherWindow::SetBusyState(bool busy) {
   is_extracting_ = busy;
-  EnableWindow(edit_game_path_, busy ? FALSE : TRUE);
-  EnableWindow(btn_browse_iso_, busy ? FALSE : TRUE);
-  EnableWindow(btn_browse_folder_, busy ? FALSE : TRUE);
-  EnableWindow(btn_save_, busy ? FALSE : TRUE);
-  EnableWindow(btn_play_, busy ? FALSE : TRUE);
-  EnableWindow(check_vsync_, busy ? FALSE : TRUE);
-  EnableWindow(check_pcss_, busy ? FALSE : TRUE);
-  EnableWindow(check_volfog_, busy ? FALSE : TRUE);
-  RefreshExtractButtonState();
-  InvalidateRect(btn_browse_iso_, nullptr, FALSE);
-  InvalidateRect(btn_browse_folder_, nullptr, FALSE);
-  InvalidateRect(btn_save_, nullptr, FALSE);
-  InvalidateRect(btn_play_, nullptr, FALSE);
-  InvalidateRect(check_vsync_, nullptr, FALSE);
-  InvalidateRect(check_pcss_, nullptr, FALSE);
-  InvalidateRect(check_volfog_, nullptr, FALSE);
+  RefreshInteractiveControlStates();
+}
+
+void LauncherWindow::SetUpdateFooterStatus(const std::wstring& text,
+                                           double progress_fraction,
+                                           bool is_success) {
+  update_status_override_ = text;
+  update_progress_fraction_ = progress_fraction;
+  update_status_is_success_ = is_success;
+  InvalidateRectLogical(kFooterPillX, kFooterPillY, kFooterPillW, kFooterPillH);
 }
 
 void LauncherWindow::SetStatusText(const std::wstring& title,
@@ -1396,9 +1521,45 @@ void LauncherWindow::OnPaint() {
   DrawTextW(mem_dc, footer_engine_text_.c_str(), -1, &eng_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-  SetTextColor(mem_dc, kColorMuted);
+  const std::wstring& line2 =
+      update_status_override_.empty() ? footer_config_text_ : update_status_override_;
+  const COLORREF line2_color =
+      update_status_override_.empty()
+          ? kColorMuted
+          : (update_status_is_success_ ? kColorStatusReady : kColorAccent);
+  SetTextColor(mem_dc, line2_color);
   RECT cfg_rc = ScaleRect(kFooterPillX + 12, kFooterPillY + 22, kFooterPillW - 24, 16);
-  DrawTextW(mem_dc, footer_config_text_.c_str(), -1, &cfg_rc,
+  DrawTextW(mem_dc, line2.c_str(), -1, &cfg_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+  if (update_progress_fraction_ >= 0.0) {
+    const double clamped = std::max(0.0, std::min(1.0, update_progress_fraction_));
+    Gdiplus::Graphics pg(mem_dc);
+    pg.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const Gdiplus::REAL bar_x = static_cast<Gdiplus::REAL>(Scale(kFooterPillX + 10));
+    const Gdiplus::REAL bar_y =
+        static_cast<Gdiplus::REAL>(Scale(kFooterPillY + kFooterPillH - 5));
+    const Gdiplus::REAL bar_w = static_cast<Gdiplus::REAL>(Scale(kFooterPillW - 20));
+    const Gdiplus::REAL bar_h = static_cast<Gdiplus::REAL>(std::max(2, Scale(3)));
+    FillAndStrokeRoundRect(pg, bar_x, bar_y, bar_w, bar_h, bar_h * 0.5f,
+                           Gdiplus::Color(150, 40, 48, 60), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    if (clamped > 0.01) {
+      FillAndStrokeRoundRect(pg, bar_x, bar_y,
+                             static_cast<Gdiplus::REAL>(bar_w * clamped), bar_h, bar_h * 0.5f,
+                             ToGdipColor(kColorAccent, 240), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    }
+  }
+
+  // --- Dynamic Bottom-Right Save Data Pill Text ---
+  SelectObject(mem_dc, font_small_);
+  SetTextColor(mem_dc, has_central_saves_ ? kColorStatusReady : kColorStatusWarn);
+  RECT save_l1_rc = ScaleRect(kSavePillX + 12, kSavePillY + 6, kSavePillW - 154, 16);
+  DrawTextW(mem_dc, save_status_line1_.c_str(), -1, &save_l1_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+  SetTextColor(mem_dc, kColorMuted);
+  RECT save_l2_rc = ScaleRect(kSavePillX + 12, kSavePillY + 22, kSavePillW - 154, 16);
+  DrawTextW(mem_dc, save_status_line2_.c_str(), -1, &save_l2_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
   BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
@@ -1579,8 +1740,14 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       volfog_checked_ = !volfog_checked_;
       InvalidateRect(check_volfog_, nullptr, FALSE);
       break;
+    case kIdBtnUpdate:
+      OnCheckOrCancelUpdate();
+      break;
     case kIdBtnSave:
       OnSaveConfig();
+      break;
+    case kIdBtnImportSave:
+      OnImportSave();
       break;
     case kIdBtnPlay:
       OnPlay();
@@ -1790,6 +1957,553 @@ void LauncherWindow::OnExtractComplete(const ExtractResult& result) {
   }
 }
 
+void LauncherWindow::OnCheckOrCancelUpdate() {
+  if (is_downloading_update_) {
+    updater_.Cancel();
+    SetUpdateFooterStatus(L"Cancelling update download...", update_progress_fraction_, false);
+    return;
+  }
+  if (is_extracting_ || is_checking_update_ || is_unpacking_update_) {
+    return;
+  }
+
+  is_checking_update_ = true;
+  SetUpdateFooterStatus(L"Checking GitHub for updates...", -1.0, false);
+  RefreshInteractiveControlStates();
+
+  HWND target_hwnd = hwnd_;
+  const bool started = updater_.StartCheck(
+      GetGitHubRepoSlug(), GetCurrentLauncherVersionString(),
+      [target_hwnd](const UpdateCheckResult& result) {
+        auto* copy = new UpdateCheckResult(result);
+        if (!PostMessageW(target_hwnd, kMsgUpdateCheckComplete, 0,
+                          reinterpret_cast<LPARAM>(copy))) {
+          delete copy;
+        }
+      });
+
+  if (!started) {
+    is_checking_update_ = false;
+    SetUpdateFooterStatus(L"", -1.0, false);
+    RefreshInteractiveControlStates();
+    MessageBoxW(hwnd_, L"Failed to start update check.", L"Update Error", MB_OK | MB_ICONERROR);
+  }
+}
+
+bool LauncherWindow::ShowUpdateAvailableDialog(const UpdateCheckResult& result) {
+  constexpr wchar_t kDlgClassName[] = L"AcfaUpdateAvailableDialog";
+  constexpr int kDlgLogicalW = 560;
+  constexpr int kDlgLogicalH = 440;
+  constexpr WORD kIdNotesEdit = 3001;
+  constexpr UINT_PTR kDlgBtnSubclassId = 2;
+
+  struct DlgState {
+    LauncherWindow* owner = nullptr;
+    const UpdateCheckResult* result = nullptr;
+    HWND dlg_hwnd = nullptr;
+    HWND edit_notes = nullptr;
+    HWND btn_yes = nullptr;
+    HWND btn_no = nullptr;
+    HWND hovered_btn = nullptr;
+    std::wstring title_line;
+    std::wstring meta_line;
+    std::wstring preserve_note;
+    bool preserve_warn = false;
+    bool done = false;
+    bool accepted = false;
+  };
+
+  DlgState state;
+  state.owner = this;
+  state.result = &result;
+
+  const std::wstring new_tag_w = Utf8ToWide(result.release.tag_name);
+  const std::wstring rel_name_w = Utf8ToWide(result.release.name);
+  const std::wstring cur_ver_w = Utf8ToWide(result.current_version);
+  state.title_line = L"Update Available: " + new_tag_w;
+  if (!rel_name_w.empty() && rel_name_w != new_tag_w &&
+      rel_name_w.find(new_tag_w) == std::wstring::npos) {
+    state.title_line += L" \u2014 " + rel_name_w;
+  }
+
+  state.meta_line = L"Installed: v" + cur_ver_w + L"  \u2022  Latest: " + new_tag_w;
+  if (result.release.selected_asset.size > 0) {
+    const double size_mb =
+        static_cast<double>(result.release.selected_asset.size) / (1024.0 * 1024.0);
+    wchar_t size_buf[64]{};
+    swprintf_s(size_buf, L"%.1f MB", size_mb);
+    state.meta_line += L"  \u2022  Size: " + std::wstring(size_buf);
+  }
+
+  state.preserve_note =
+      L"Your config (acfa.toml, acfa_f6_settings.ini) and saves will be preserved. "
+      L"The launcher will close and relaunch automatically after installing.";
+  if (!paths_.repo_root.empty()) {
+    state.preserve_warn = true;
+    state.preserve_note +=
+        L"\nDev repo detected \u2014 release files will unpack into: " +
+        paths_.launcher_dir.wstring();
+  }
+
+  static SUBCLASSPROC s_btn_subclass = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                          UINT_PTR subclass_id, DWORD_PTR ref_data) -> LRESULT {
+    auto* st = reinterpret_cast<DlgState*>(ref_data);
+    if (st) {
+      switch (msg) {
+        case WM_MOUSEMOVE:
+          if (st->hovered_btn != hwnd) {
+            HWND prev = st->hovered_btn;
+            st->hovered_btn = hwnd;
+            if (prev) {
+              InvalidateRect(prev, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          break;
+        case WM_MOUSELEAVE:
+          if (st->hovered_btn == hwnd) {
+            st->hovered_btn = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          break;
+        case WM_NCDESTROY:
+          RemoveWindowSubclass(hwnd, s_btn_subclass, subclass_id);
+          break;
+        default:
+          break;
+      }
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  };
+
+  auto dlg_wndproc = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) -> LRESULT {
+    DlgState* st = nullptr;
+    if (msg == WM_NCCREATE) {
+      auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+      st = static_cast<DlgState*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+      st->dlg_hwnd = hwnd;
+    } else {
+      st = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!st || !st->owner) {
+      return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    LauncherWindow* owner = st->owner;
+    switch (msg) {
+      case WM_CREATE: {
+        BOOL dark = TRUE;
+        if (FAILED(DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark)))) {
+          DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeFallback, &dark, sizeof(dark));
+        }
+
+        st->edit_notes = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
+                ES_AUTOVSCROLL,
+            owner->Scale(26), owner->Scale(104), owner->Scale(508), owner->Scale(220), hwnd,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdNotesEdit)), owner->instance_,
+            nullptr);
+        SendMessageW(st->edit_notes, WM_SETFONT, reinterpret_cast<WPARAM>(owner->font_body_), TRUE);
+        TrySetDarkTheme(st->edit_notes, L"DarkMode_Explorer");
+        const std::wstring notes_w =
+            Utf8ToWide(FormatReleaseNotesForDisplay(st->result->release.body));
+        SetWindowTextW(st->edit_notes, notes_w.c_str());
+
+        auto make_dlg_btn = [&](WORD id, const wchar_t* text, int x, int y, int w, int h) -> HWND {
+          HWND btn = CreateWindowExW(
+              0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+              owner->Scale(x), owner->Scale(y), owner->Scale(w), owner->Scale(h), hwnd,
+              reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), owner->instance_, nullptr);
+          SetWindowSubclass(btn, s_btn_subclass, kDlgBtnSubclassId,
+                            reinterpret_cast<DWORD_PTR>(st));
+          return btn;
+        };
+
+        st->btn_no = make_dlg_btn(IDCANCEL, L"No", 338, 384, 92, 36);
+        st->btn_yes = make_dlg_btn(IDYES, L"Yes, Update", 438, 384, 104, 36);
+        return 0;
+      }
+
+      case WM_ERASEBKGND:
+        return 1;
+
+      case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+
+        HDC mem_dc = CreateCompatibleDC(hdc);
+        HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+
+        FillRect(mem_dc, &client, owner->bg_brush_);
+
+        Gdiplus::Graphics g(mem_dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+        // Top 2px amber accent strip.
+        Gdiplus::SolidBrush accent_brush(ToGdipColor(kColorAccent, 240));
+        g.FillRectangle(&accent_brush, 0, 0, client.right, std::max(2, owner->Scale(2)));
+
+        // Rounded dark frame for release notes EDIT box.
+        FillAndStrokeRoundRect(
+            g, static_cast<Gdiplus::REAL>(owner->Scale(18)),
+            static_cast<Gdiplus::REAL>(owner->Scale(96)),
+            static_cast<Gdiplus::REAL>(owner->Scale(524)),
+            static_cast<Gdiplus::REAL>(owner->Scale(236)),
+            static_cast<Gdiplus::REAL>(owner->Scale(8)),
+            ToGdipColor(kColorEditBg, 255), ToGdipColor(kColorEditBorder, 230), 1.0f);
+
+        // Subtle divider above bottom question/buttons row.
+        Gdiplus::Pen div_pen(Gdiplus::Color(135, 62, 74, 92), 1.0f);
+        g.DrawLine(&div_pen, static_cast<Gdiplus::REAL>(owner->Scale(18)),
+                   static_cast<Gdiplus::REAL>(owner->Scale(376)),
+                   static_cast<Gdiplus::REAL>(owner->Scale(542)),
+                   static_cast<Gdiplus::REAL>(owner->Scale(376)));
+
+        SetBkMode(mem_dc, TRANSPARENT);
+
+        // Title
+        SelectObject(mem_dc, owner->font_title_);
+        SetTextColor(mem_dc, kColorText);
+        RECT title_rc = owner->ScaleRect(18, 14, 524, 24);
+        DrawTextW(mem_dc, st->title_line.c_str(), -1, &title_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // Metadata line
+        SelectObject(mem_dc, owner->font_small_);
+        SetTextColor(mem_dc, kColorMuted);
+        RECT meta_rc = owner->ScaleRect(18, 40, 524, 18);
+        DrawTextW(mem_dc, st->meta_line.c_str(), -1, &meta_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // Section header
+        SelectObject(mem_dc, owner->font_section_);
+        SetTextColor(mem_dc, kColorAccent);
+        RECT hdr_rc = owner->ScaleRect(18, 72, 524, 18);
+        DrawTextW(mem_dc, L"WHAT'S NEW / RELEASE NOTES", -1, &hdr_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Preservation / dev repo note
+        SelectObject(mem_dc, owner->font_small_);
+        SetTextColor(mem_dc, st->preserve_warn ? kColorStatusWarn : kColorMuted);
+        RECT note_rc = owner->ScaleRect(18, 338, 524, 34);
+        DrawTextW(mem_dc, st->preserve_note.c_str(), -1, &note_rc,
+                  DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        // Question prompt
+        SelectObject(mem_dc, owner->font_body_bold_);
+        SetTextColor(mem_dc, kColorText);
+        RECT q_rc = owner->ScaleRect(18, 384, 306, 36);
+        DrawTextW(mem_dc, L"Do you want to update now?", -1, &q_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+      }
+
+      case WM_CTLCOLORSTATIC:
+      case WM_CTLCOLOREDIT: {
+        HDC hdc = reinterpret_cast<HDC>(wparam);
+        SetTextColor(hdc, kColorText);
+        SetBkColor(hdc, kColorEditBg);
+        return reinterpret_cast<LRESULT>(owner->edit_brush_);
+      }
+
+      case WM_DRAWITEM: {
+        const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (!dis || dis->CtlType != ODT_BUTTON) {
+          break;
+        }
+        const bool is_yes = (dis->CtlID == IDYES);
+        const bool is_pressed = (dis->itemState & ODS_SELECTED) != 0;
+        const bool is_hovered = (dis->hwndItem == st->hovered_btn);
+
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        FillRect(hdc, &rc, owner->bg_brush_);
+
+        Gdiplus::Graphics g(hdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+        Gdiplus::Color fill;
+        Gdiplus::Color border;
+        COLORREF text_color = kColorText;
+        if (is_yes) {
+          const COLORREF c =
+              is_pressed ? kColorAccentPressed : (is_hovered ? kColorAccentHover : kColorAccent);
+          fill = ToGdipColor(c, 245);
+          border = ToGdipColor(c, 255);
+          text_color = RGB(0x10, 0x13, 0x18);
+        } else {
+          const COLORREF c = is_pressed ? kColorSecondaryPressed
+                                        : (is_hovered ? kColorSecondaryHover : kColorSecondary);
+          fill = ToGdipColor(c, is_hovered ? 235 : 215);
+          border = is_hovered ? Gdiplus::Color(235, 0x5A, 0x6A, 0x80)
+                              : ToGdipColor(kColorSecondaryBorder, 200);
+          text_color = kColorText;
+        }
+
+        FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(rc.left),
+                               static_cast<Gdiplus::REAL>(rc.top),
+                               static_cast<Gdiplus::REAL>(rc.right - rc.left),
+                               static_cast<Gdiplus::REAL>(rc.bottom - rc.top),
+                               static_cast<Gdiplus::REAL>(owner->Scale(7)), fill, border, 1.0f);
+
+        std::wstring label = GetControlText(dis->hwndItem);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, text_color);
+        HGDIOBJ old_font = SelectObject(hdc, owner->font_button_);
+        DrawTextW(hdc, label.c_str(), -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_font);
+        return TRUE;
+      }
+
+      case WM_COMMAND: {
+        const WORD id = LOWORD(wparam);
+        if (id == IDYES) {
+          st->accepted = true;
+          st->done = true;
+          return 0;
+        }
+        if (id == IDCANCEL) {
+          st->accepted = false;
+          st->done = true;
+          return 0;
+        }
+        break;
+      }
+
+      case WM_CLOSE:
+        st->accepted = false;
+        st->done = true;
+        return 0;
+
+      default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+  };
+
+  static bool s_class_registered = false;
+  if (!s_class_registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = dlg_wndproc;
+    wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kDlgClassName;
+    if (RegisterClassExW(&wc) != 0) {
+      s_class_registered = true;
+    }
+  }
+
+  constexpr DWORD kDlgStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+  RECT desired{0, 0, Scale(kDlgLogicalW), Scale(kDlgLogicalH)};
+  AdjustWindowRectExForDpi(&desired, kDlgStyle, FALSE, 0, dpi_);
+  const int dlg_w = desired.right - desired.left;
+  const int dlg_h = desired.bottom - desired.top;
+
+  RECT parent_rc{};
+  GetWindowRect(hwnd_, &parent_rc);
+  int pos_x = parent_rc.left + ((parent_rc.right - parent_rc.left) - dlg_w) / 2;
+  int pos_y = parent_rc.top + ((parent_rc.bottom - parent_rc.top) - dlg_h) / 2;
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+  if (GetMonitorInfoW(mon, &mi)) {
+    const RECT& wa = mi.rcWork;
+    if (pos_x + dlg_w > wa.right) pos_x = wa.right - dlg_w;
+    if (pos_y + dlg_h > wa.bottom) pos_y = wa.bottom - dlg_h;
+    if (pos_x < wa.left) pos_x = wa.left;
+    if (pos_y < wa.top) pos_y = wa.top;
+  }
+
+  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kDlgClassName, L"Update Available", kDlgStyle,
+                             pos_x, pos_y, dlg_w, dlg_h, hwnd_, nullptr, instance_, &state);
+  if (!dlg) {
+    return false;
+  }
+
+  EnableWindow(hwnd_, FALSE);
+  ShowWindow(dlg, SW_SHOW);
+  UpdateWindow(dlg);
+  if (state.edit_notes) {
+    SendMessageW(state.edit_notes, EM_SETSEL, 0, 0);
+  }
+  if (state.btn_yes) {
+    SetFocus(state.btn_yes);
+  }
+
+  MSG msg{};
+  while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      state.accepted = false;
+      state.done = true;
+      break;
+    }
+    if (!IsDialogMessageW(dlg, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+  if (msg.message == WM_QUIT) {
+    PostQuitMessage(static_cast<int>(msg.wParam));
+  }
+
+  // Re-enable parent BEFORE destroying modal dialog so focus returns cleanly to launcher.
+  EnableWindow(hwnd_, TRUE);
+  DestroyWindow(dlg);
+  SetForegroundWindow(hwnd_);
+  return state.accepted;
+}
+
+void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
+  is_checking_update_ = false;
+  RefreshInteractiveControlStates();
+
+  if (!result.ok) {
+    SetUpdateFooterStatus(L"", -1.0, false);
+    const std::wstring msg = result.error.empty()
+                                 ? L"Could not check GitHub Releases for updates."
+                                 : Utf8ToWide(result.error);
+    MessageBoxW(hwnd_, msg.c_str(), L"Update Check Failed", MB_OK | MB_ICONERROR);
+    return;
+  }
+
+  if (!result.update_available) {
+    const std::wstring ver_w = Utf8ToWide(result.current_version);
+    SetUpdateFooterStatus(L"Up to date (v" + ver_w + L")", -1.0, true);
+    const std::wstring msg =
+        L"No new updates available.\n\nYou are already running the latest version (v" + ver_w +
+        L").";
+    MessageBoxW(hwnd_, msg.c_str(), L"Check for Updates", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+
+  const std::wstring new_tag_w = Utf8ToWide(result.release.tag_name);
+  if (result.release.selected_asset.download_url.empty()) {
+    SetUpdateFooterStatus(L"Update available: " + new_tag_w + L" (no win-x64 zip)", -1.0, false);
+    const std::wstring msg =
+        L"A newer release (" + new_tag_w +
+        L") was found on GitHub, but no Windows x64 .zip archive is attached to it.\n\n"
+        L"Please check the GitHub Releases page manually.";
+    MessageBoxW(hwnd_, msg.c_str(), L"Update Available", MB_OK | MB_ICONWARNING);
+    return;
+  }
+
+  if (!ShowUpdateAvailableDialog(result)) {
+    SetUpdateFooterStatus(L"Update available: " + new_tag_w, -1.0, false);
+    return;
+  }
+
+  is_downloading_update_ = true;
+  is_unpacking_update_ = false;
+  SetUpdateFooterStatus(L"Downloading " + new_tag_w + L"...", 0.0, false);
+  RefreshInteractiveControlStates();
+
+  HWND target_hwnd = hwnd_;
+  const bool started = updater_.StartDownloadAndUnpack(
+      result.release,
+      [target_hwnd](const DownloadProgress& progress) {
+        auto* copy = new DownloadProgress(progress);
+        if (!PostMessageW(target_hwnd, kMsgUpdateProgress, 0,
+                          reinterpret_cast<LPARAM>(copy))) {
+          delete copy;
+        }
+      },
+      [target_hwnd](const UpdatePrepareResult& prep) {
+        auto* copy = new UpdatePrepareResult(prep);
+        if (!PostMessageW(target_hwnd, kMsgUpdatePrepareComplete, 0,
+                          reinterpret_cast<LPARAM>(copy))) {
+          delete copy;
+        }
+      });
+
+  if (!started) {
+    is_downloading_update_ = false;
+    is_unpacking_update_ = false;
+    SetUpdateFooterStatus(L"", -1.0, false);
+    RefreshInteractiveControlStates();
+    MessageBoxW(hwnd_, L"Failed to start update download.", L"Update Error", MB_OK | MB_ICONERROR);
+  }
+}
+
+void LauncherWindow::OnUpdateProgress(const DownloadProgress& progress) {
+  if (!is_downloading_update_ && !is_unpacking_update_) {
+    return;
+  }
+  if (progress.unpacking) {
+    is_downloading_update_ = false;
+    is_unpacking_update_ = true;
+    SetUpdateFooterStatus(L"Unpacking update...", 1.0, false);
+    RefreshInteractiveControlStates();
+    return;
+  }
+  double frac = 0.0;
+  if (progress.total_bytes > 0) {
+    frac = static_cast<double>(progress.bytes_downloaded) /
+           static_cast<double>(progress.total_bytes);
+    frac = std::max(0.0, std::min(1.0, frac));
+  }
+  SetUpdateFooterStatus(L"Downloading: " + Utf8ToWide(progress.status_text), frac, false);
+}
+
+void LauncherWindow::OnUpdatePrepareComplete(const UpdatePrepareResult& result) {
+  is_downloading_update_ = false;
+  is_unpacking_update_ = false;
+  update_progress_fraction_ = -1.0;
+
+  if (result.cancelled) {
+    SetUpdateFooterStatus(L"Update cancelled.", -1.0, false);
+    RefreshInteractiveControlStates();
+    return;
+  }
+
+  if (!result.ok) {
+    SetUpdateFooterStatus(L"Update failed.", -1.0, false);
+    RefreshInteractiveControlStates();
+    const std::wstring msg =
+        result.error.empty() ? L"Failed to download or unpack the update." : Utf8ToWide(result.error);
+    MessageBoxW(hwnd_, msg.c_str(), L"Update Failed", MB_OK | MB_ICONERROR);
+    return;
+  }
+
+  std::string helper_err;
+  if (!LaunchUpdateHelperAndPrepareExit(result.staging_root, result.payload_dir,
+                                        paths_.launcher_dir, result.target_version, &helper_err)) {
+    std::error_code ec;
+    std::filesystem::remove_all(result.staging_root, ec);
+    SetUpdateFooterStatus(L"Update failed.", -1.0, false);
+    RefreshInteractiveControlStates();
+    const std::wstring msg = helper_err.empty()
+                                 ? L"Failed to launch updater helper process."
+                                 : Utf8ToWide(helper_err);
+    MessageBoxW(hwnd_, msg.c_str(), L"Update Failed", MB_OK | MB_ICONERROR);
+    return;
+  }
+
+  // Exit cleanly so the helper can swap files and relaunch the new launcher.
+  DestroyWindow(hwnd_);
+}
+
 bool LauncherWindow::SaveCurrentSettings(std::string* error_out) {
   settings_ = GatherSettingsFromControls();
   const ConfigIoResult res = SaveSettings(settings_, paths_.acfa_toml, paths_.f6_settings_ini);
@@ -1811,9 +2525,138 @@ void LauncherWindow::OnSaveConfig() {
     return;
   }
   RefreshValidation();
+  update_status_override_.clear();
+  update_progress_fraction_ = -1.0;
   footer_config_text_ =
       L"Saved: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
   InvalidateRectLogical(kFooterPillX, kFooterPillY, kFooterPillW, kFooterPillH);
+}
+
+void LauncherWindow::RefreshSaveStatus(bool attempt_auto_migrate) {
+  if (central_user_root_.empty()) {
+    has_central_saves_ = false;
+    save_status_line1_ = L"Saves: Central path unavailable";
+    save_status_line2_.clear();
+    InvalidateRectLogical(kSavePillX, kSavePillY, kSavePillW, kSavePillH);
+    return;
+  }
+
+  acfa::SaveMigrationResult mig_res;
+  if (attempt_auto_migrate) {
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = paths_.config_dir;
+    opts.game_data_root = PathFromUtf8(settings_.game_root);
+    mig_res = acfa::MigrateLegacySavesIfNeeded(central_user_root_, opts);
+  }
+
+  const auto info = acfa::InspectUserRoot(central_user_root_);
+  has_central_saves_ = info.has_saves;
+  if (mig_res.migrated) {
+    save_status_line1_ = L"Saves: Imported from previous build (" +
+                         std::to_wstring(mig_res.files_copied) + L" files)";
+  } else if (has_central_saves_) {
+    save_status_line1_ = L"Saves: Active (" + std::to_wstring(info.file_count) + L" files)";
+  } else {
+    save_status_line1_ = L"Saves: None found yet (will start new or import)";
+  }
+  save_status_line2_ = Utf8ToWide(PathToUtf8ForwardSlash(central_user_root_));
+  InvalidateRectLogical(kSavePillX, kSavePillY, kSavePillW, kSavePillH);
+}
+
+bool LauncherWindow::RunManualSaveImport(bool allow_replace_existing) {
+  if (central_user_root_.empty()) {
+    MessageBoxW(hwnd_, L"Could not determine the central save directory.",
+                L"Import Save Failed", MB_OK | MB_ICONERROR);
+    return false;
+  }
+
+  std::filesystem::path init_dir = paths_.config_dir;
+  if (init_dir.empty()) {
+    init_dir = paths_.launcher_dir;
+  }
+
+  for (;;) {
+    const std::wstring picked =
+        PickFolder(init_dir, L"Select Prior ACFA-Recomp Build Folder or 'user' Folder");
+    if (picked.empty()) {
+      return false;
+    }
+
+    const std::filesystem::path picked_path(picked);
+    init_dir = picked_path;
+    const auto resolved = acfa::ResolveUserRootFromPickedFolder(picked_path);
+    if (resolved.empty()) {
+      const int retry = MessageBoxW(
+          hwnd_,
+          L"No Armored Core: For Answer save data was found in the selected folder.\n\n"
+          L"Please select:\n"
+          L"  \u2022 Your previous ACFA-Recomp build folder\n"
+          L"  \u2022 Its 'user' subfolder\n"
+          L"  \u2022 Or a save folder inside 'user' (e.g. B13EBABEBABEBABE / 465307DA)",
+          L"No Save Data Found", MB_RETRYCANCEL | MB_ICONWARNING);
+      if (retry == IDRETRY) {
+        continue;
+      }
+      return false;
+    }
+
+    if (acfa::ArePathsEquivalent(resolved, central_user_root_)) {
+      MessageBoxW(hwnd_,
+                  L"That folder is already the active central save folder.",
+                  L"Already Active", MB_OK | MB_ICONINFORMATION);
+      return true;
+    }
+
+    const bool target_has_saves = acfa::InspectUserRoot(central_user_root_).has_saves;
+    bool overwrite = false;
+    if (target_has_saves) {
+      if (!allow_replace_existing) {
+        return true;
+      }
+      const std::wstring warn_msg =
+          L"Existing save files were found in the central save folder.\n\n"
+          L"Back up your current save and replace it with the save from:\n" +
+          resolved.wstring();
+      const int confirm =
+          MessageBoxW(hwnd_, warn_msg.c_str(), L"Replace Existing Save?",
+                      MB_YESNO | MB_ICONWARNING);
+      if (confirm != IDYES) {
+        return false;
+      }
+      overwrite = true;
+    }
+
+    std::filesystem::path backup_dir;
+    const auto res = acfa::ImportSavesFromUserRoot(resolved, central_user_root_, overwrite,
+                                                   &backup_dir);
+    if (!res.migrated) {
+      std::wstring err_msg = L"Failed to import save files.";
+      if (!res.warnings.empty()) {
+        err_msg += L"\n\n" + Utf8ToWide(res.warnings.front());
+      }
+      MessageBoxW(hwnd_, err_msg.c_str(), L"Import Save Failed", MB_OK | MB_ICONERROR);
+      return false;
+    }
+
+    has_central_saves_ = true;
+    save_status_line1_ =
+        L"Saves: Imported (" + std::to_wstring(res.files_copied) + L" files)";
+    save_status_line2_ = Utf8ToWide(PathToUtf8ForwardSlash(central_user_root_));
+    InvalidateRectLogical(kSavePillX, kSavePillY, kSavePillW, kSavePillH);
+
+    std::wstring ok_msg = L"Imported " + std::to_wstring(res.files_copied) +
+                          L" save file(s) into:\n" + central_user_root_.wstring() +
+                          L"\n\nOriginal files were preserved.";
+    if (!backup_dir.empty()) {
+      ok_msg += L"\n\nYour previous central save was backed up to:\n" + backup_dir.wstring();
+    }
+    MessageBoxW(hwnd_, ok_msg.c_str(), L"Save Imported", MB_OK | MB_ICONINFORMATION);
+    return true;
+  }
+}
+
+void LauncherWindow::OnImportSave() {
+  RunManualSaveImport(/*allow_replace_existing=*/true);
 }
 
 void LauncherWindow::OnPlay() {
@@ -1837,6 +2680,28 @@ void LauncherWindow::OnPlay() {
     MessageBoxW(hwnd_, L"acfa.exe was not found. Please build the project first.",
                 L"Executable Not Found", MB_OK | MB_ICONERROR);
     return;
+  }
+
+  RefreshSaveStatus(/*attempt_auto_migrate=*/true);
+  if (!central_user_root_.empty() && !has_central_saves_ &&
+      !acfa::HasSaveImportPromptBeenDismissed(central_user_root_)) {
+    const int choice = MessageBoxW(
+        hwnd_,
+        L"No existing save file was found in the central save folder or detected automatically.\n\n"
+        L"Do you have a save from an earlier ACFA-Recomp build that you'd like to import?\n\n"
+        L"  \u2022 Yes: Locate your prior ACFA-Recomp build folder (or 'user' folder)\n"
+        L"  \u2022 No: Start a new save and don't ask again\n"
+        L"  \u2022 Cancel: Return to the launcher",
+        L"Import Existing Save Data?", MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDYES) {
+      if (!RunManualSaveImport(/*allow_replace_existing=*/false)) {
+        return;
+      }
+    } else if (choice == IDNO) {
+      acfa::MarkSaveImportPromptDismissed(central_user_root_);
+    } else {
+      return;
+    }
   }
 
   const std::wstring exe_w = paths_.acfa_exe.wstring();

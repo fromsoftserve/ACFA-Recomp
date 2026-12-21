@@ -1,13 +1,17 @@
 // acfa - ReXGlue Recompiled Project
 
 #include <filesystem>
-#include <system_error>
 
 #include <rex/app/title_app.h>
+#include <rex/kernel/title_paths.h>
+#include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/platform/file.h>
 #include <rex/settings_registry.h>
+#include <rex/string/text.h>
 
 #include "acfa_debug_ui.h"
+#include "acfa_save_paths.h"
 #include "generated/default/acfa_init.h"
 
 class AcfaApp : public rex::app::TitleApp {
@@ -16,24 +20,10 @@ class AcfaApp : public rex::app::TitleApp {
 
  protected:
   [[nodiscard]] rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
-    std::error_code ec;
-    for (auto current = rex::platform::GetExecutableFolder(); !current.empty();) {
-      const auto user_dir = current / "user";
-      const bool has_manifest =
-          std::filesystem::is_regular_file(current / "acfa_manifest.toml", ec) && !ec;
-      ec.clear();
-      const bool has_user_dir = std::filesystem::is_directory(user_dir, ec) && !ec;
-      ec.clear();
-      if (has_manifest && has_user_dir) {
-        REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "app.user_root",
-                                      user_dir.generic_string()));
-        break;
-      }
-      const auto parent = current.parent_path();
-      if (parent == current) {
-        break;
-      }
-      current = parent;
+    central_user_root_ = acfa::GetCentralUserRoot();
+    if (!central_user_root_.empty()) {
+      REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "app.user_root",
+                                    rex::string::PathToUTF8(central_user_root_)));
     }
 
     REX_TRY_VOID(
@@ -55,11 +45,37 @@ class AcfaApp : public rex::app::TitleApp {
     return rex::Ok();
   }
 
+  [[nodiscard]] rex::Result<void> OnInit() override {
+    REX_TRY_VOID(TitleApp::OnInit());
+    const auto settled_user_root = REX_PATHS().user_root.Get();
+    REXSYS_INFO("AC:FA user_root = {}", rex::string::PathToUTF8(settled_user_root));
+    if (!central_user_root_.empty() &&
+        acfa::ArePathsEquivalent(settled_user_root, central_user_root_)) {
+      acfa::SaveMigrationOptions opts;
+      opts.exe_dir = rex::platform::GetExecutableFolder();
+      opts.game_data_root = GetTitleRuntime().GetTitlePaths().game_root.Get();
+      const auto result = acfa::MigrateLegacySavesIfNeeded(settled_user_root, opts);
+      if (result.migrated) {
+        REXSYS_INFO(
+            "AC:FA migrated {} save file(s) from '{}' to '{}' (originals preserved)",
+            result.files_copied, rex::string::PathToUTF8(result.source_user_root),
+            rex::string::PathToUTF8(settled_user_root));
+      }
+      for (const auto& warning : result.warnings) {
+        REXSYS_WARN("AC:FA save migration: {}", warning);
+      }
+    }
+    return rex::Ok();
+  }
+
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
     REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
     return rex::Ok();
   }
+
+ private:
+  std::filesystem::path central_user_root_;
 };
 
 REX_TITLE_APP(AcfaApp)

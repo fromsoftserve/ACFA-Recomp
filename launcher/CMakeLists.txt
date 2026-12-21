@@ -6,16 +6,38 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(_acfa_version_file "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt")
+set(_acfa_default_version "0.1.2")
+if(EXISTS "${_acfa_version_file}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_acfa_version_file}")
+    file(READ "${_acfa_version_file}" _acfa_version_raw)
+    string(STRIP "${_acfa_version_raw}" _acfa_version_stripped)
+    if(NOT "${_acfa_version_stripped}" STREQUAL "")
+        set(_acfa_default_version "${_acfa_version_stripped}")
+    endif()
+endif()
+set(ACFA_LAUNCHER_VERSION "${_acfa_default_version}" CACHE STRING "AC:FA launcher version")
+set(ACFA_GITHUB_REPO "fromsoftserve/ACFA-Recomp" CACHE STRING "GitHub owner/repo for update checks")
+
 add_library(acfa_launcher_core STATIC
     src/paths.cpp
     src/game_validator.cpp
     src/config_io.cpp
     src/extractor.cpp
     src/gpu_probe.cpp
+    src/updater.cpp
+    ../src/acfa_save_paths.cpp
 )
-target_include_directories(acfa_launcher_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(acfa_launcher_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+target_compile_definitions(acfa_launcher_core PUBLIC
+    ACFA_LAUNCHER_VERSION_STR="${ACFA_LAUNCHER_VERSION}"
+    ACFA_GITHUB_REPO_STR="${ACFA_GITHUB_REPO}"
+)
 if(WIN32)
-    target_link_libraries(acfa_launcher_core PUBLIC dxgi)
+    target_link_libraries(acfa_launcher_core PUBLIC dxgi winhttp shell32 ole32 advapi32)
 endif()
 if(MSVC OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     target_compile_options(acfa_launcher_core PRIVATE /W4 /EHsc)

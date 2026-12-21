@@ -23,6 +23,7 @@
 #include "game_validator.h"
 #include "gpu_probe.h"
 #include "paths.h"
+#include "updater.h"
 
 namespace acfa_launcher {
 
@@ -34,6 +35,7 @@ class LauncherWindow {
   LauncherWindow(const LauncherWindow&) = delete;
   LauncherWindow& operator=(const LauncherWindow&) = delete;
 
+  void SetUpdatedToVersion(const std::string& version) { updated_to_version_ = version; }
   bool Create(HINSTANCE instance);
   void Show(int cmd_show);
   HWND hwnd() const { return hwnd_; }
@@ -55,6 +57,9 @@ class LauncherWindow {
   void OnDrawItem(const DRAWITEMSTRUCT* dis);
   void OnExtractProgress(const std::string& line);
   void OnExtractComplete(const ExtractResult& result);
+  void OnUpdateCheckComplete(const UpdateCheckResult& result);
+  void OnUpdateProgress(const DownloadProgress& progress);
+  void OnUpdatePrepareComplete(const UpdatePrepareResult& result);
   HBRUSH OnCtlColor(HDC hdc, HWND ctrl, UINT msg);
 
   void CreateFonts();
@@ -66,17 +71,25 @@ class LauncherWindow {
   LauncherSettings GatherSettingsFromControls() const;
 
   void RefreshValidation();
+  void RefreshSaveStatus(bool attempt_auto_migrate);
+  bool RunManualSaveImport(bool allow_replace_existing);
   void RefreshExtractButtonState();
+  void RefreshInteractiveControlStates();
   void UpdateFooterSummary();
   void SetBusyState(bool busy);
   void SetStatusText(const std::wstring& title, const std::wstring& detail, COLORREF dot_color);
+  void SetUpdateFooterStatus(const std::wstring& text, double progress_fraction = -1.0,
+                             bool is_success = false);
   void InvalidateCard1Status();
   void InvalidateRectLogical(int x, int y, int w, int h);
 
   void OnBrowseIso();
   void OnBrowseFolder();
   void OnExtractOrCancel();
+  void OnCheckOrCancelUpdate();
+  bool ShowUpdateAvailableDialog(const UpdateCheckResult& result);
   void OnSaveConfig();
+  void OnImportSave();
   void OnPlay();
 
   bool SaveCurrentSettings(std::string* error_out);
@@ -131,8 +144,10 @@ class LauncherWindow {
   HWND check_volfog_ = nullptr;
   HWND tooltip_hwnd_ = nullptr;
 
+  HWND btn_update_ = nullptr;
   HWND btn_save_ = nullptr;
   HWND btn_play_ = nullptr;
+  HWND btn_import_save_ = nullptr;
 
   // Hover state tracking for owner-drawn buttons
   HWND hovered_button_ = nullptr;
@@ -146,8 +161,16 @@ class LauncherWindow {
   GpuAdapterInfo gpu_info_;
   ValidationResult validation_;
   IsoExtractor extractor_;
+  LauncherUpdater updater_;
   bool updating_path_text_ = false;
   bool is_extracting_ = false;
+  bool is_checking_update_ = false;
+  bool is_downloading_update_ = false;
+  bool is_unpacking_update_ = false;
+  double update_progress_fraction_ = -1.0;
+  bool update_status_is_success_ = false;
+  std::wstring update_status_override_;
+  std::string updated_to_version_;
   bool acfa_exe_exists_ = false;
   bool rexglue_exe_exists_ = false;
   std::filesystem::path pending_extract_dest_;
@@ -157,6 +180,10 @@ class LauncherWindow {
   COLORREF status_dot_color_ = RGB(0xE5, 0xA9, 0x3B);
   std::wstring footer_engine_text_;
   std::wstring footer_config_text_;
+  std::filesystem::path central_user_root_;
+  bool has_central_saves_ = false;
+  std::wstring save_status_line1_;
+  std::wstring save_status_line2_;
 };
 
 }  // namespace acfa_launcher

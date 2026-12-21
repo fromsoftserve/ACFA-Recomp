@@ -1,11 +1,25 @@
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "",
     [string]$OutDir = "dist"
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$VersionFile = Join-Path $RepoRoot "VERSION.txt"
+$FileVersion = $null
+if (Test-Path $VersionFile) {
+    $Trimmed = (Get-Content -Path $VersionFile -Raw).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($Trimmed)) {
+        $FileVersion = $Trimmed
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = if ($FileVersion) { $FileVersion } else { "0.1.2" }
+}
+elseif ($FileVersion -and ($Version -ne $FileVersion)) {
+    Write-Warning "Explicit -Version '$Version' differs from VERSION.txt file '$FileVersion'. Ensure acfa_launcher.exe was built with -Version '$Version' so the updater reports the matching version."
+}
 $StageName = "ACFA-Recomp-v$Version-win-x64"
 $OutPath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $RepoRoot $OutDir }
 $StageDir = Join-Path $OutPath $StageName
@@ -115,6 +129,12 @@ QUICK START
 4. Select your preferred resolution, anti-aliasing, and graphics options.
 5. Click PLAY.
 6. Press F6 in-game at any time to open the live graphics & debug overlay.
+
+SAVE FILES
+Saves, profile data, and achievements are stored centrally at:
+  %APPDATA%\ACFA-Recomp\user
+On first launch, saves from prior ACFA-Recomp builds are automatically
+detected and copied into this folder (original files are preserved).
 
 OPTIONAL CUSTOM LAUNCHER BACKGROUND
 You may optionally drop your own image named launcher_bg.jpg next to

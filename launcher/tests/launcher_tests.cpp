@@ -1,6 +1,10 @@
+#include "acfa_save_paths.h"
 #include "config_io.h"
 #include "game_validator.h"
 #include "gpu_probe.h"
+#include "updater.h"
+
+#include <chrono>
 
 #include <cstdint>
 #include <cstdlib>
@@ -483,6 +487,581 @@ void TestSsaaEffectiveResolutionAndRoundTrip(const std::filesystem::path& temp_d
   test_ssaa_rt(AaMode::kSsaaAuto, AaMode::kSsaa150x, ResolutionScale::k1080p_1_5x, "9", "4");
 }
 
+void WriteTextFile(const std::filesystem::path& path, const std::string& content) {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << content;
+}
+
+void SetWriteTimeOffset(const std::filesystem::path& path, std::chrono::seconds offset) {
+  std::error_code ec;
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(path, now + offset, ec);
+  Expect(!ec, "last_write_time updated");
+}
+
+void TestSavePathsAndMigration(const std::filesystem::path& temp_dir) {
+  const auto root = temp_dir / "save_migration";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  // 1. GetCentralUserRoot() returns a non-empty path ending with ACFA-Recomp/user.
+  const auto central = acfa::GetCentralUserRoot();
+  Expect(!central.empty(), "GetCentralUserRoot is non-empty");
+  Expect(central.filename() == "user", "GetCentralUserRoot ends with 'user'");
+  Expect(central.parent_path().filename() == "ACFA-Recomp",
+         "GetCentralUserRoot parent is 'ACFA-Recomp'");
+
+  // 2. InspectUserRoot ignores empty dirs, cache/, and console_history.txt,
+  //    and detects <16-hex-XUID>/<8-hex-TitleID>, <8-hex-TitleID>/profile, and achievements/*.toml.
+  const auto cache_only = root / "cache_only_user";
+  WriteTextFile(cache_only / "cache" / "shaders" / "465307DA.xsh", "shader");
+  WriteTextFile(cache_only / "console_history.txt", "help\n");
+  Expect(!acfa::InspectUserRoot(cache_only).has_saves,
+         "InspectUserRoot ignores cache and console_history");
+
+  const auto alt_title = root / "alt_title_user";
+  WriteTextFile(alt_title / "B13EBABEBABEBABE" / "5553081E" / "00000001" / "SAVE0" / "DATA.DAT",
+                "alt");
+  Expect(acfa::InspectUserRoot(alt_title).has_saves,
+         "InspectUserRoot detects alternate 8-hex TitleID");
+  Expect(acfa::InspectUserRoot(alt_title).file_count == 1,
+         "InspectUserRoot counts alternate TitleID file");
+
+  const auto profile_only = root / "profile_only_user";
+  WriteTextFile(profile_only / "465307DA" / "profile" / "settings.bin", "prof");
+  Expect(acfa::InspectUserRoot(profile_only).has_saves,
+         "InspectUserRoot detects <TitleID>/profile/");
+
+  const auto ach_only = root / "ach_only_user";
+  WriteTextFile(ach_only / "achievements" / "465307DA.toml", "unlocked = []\n");
+  Expect(acfa::InspectUserRoot(ach_only).has_saves,
+         "InspectUserRoot detects achievements/*.toml");
+
+  // 3. In-place <exe_dir>/user migration copies saves/headers/profile/achievements,
+  //    skips cache/ and console_history.txt, and preserves originals.
+  {
+    const auto case_dir = root / "case_inplace";
+    const auto exe_dir = case_dir / "ACFA-Recomp-v0.1.2-win-x64";
+    const auto target = case_dir / "central_user";
+    const auto src_user = exe_dir / "user";
+    const auto src_save = src_user / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    const auto src_hdr = src_user / "B13EBABEBABEBABE" / "465307DA" / "Headers" / "00000001" / "GAMEDAT0000.header";
+    const auto src_prof = src_user / "465307DA" / "profile" / "user.dat";
+    const auto src_ach = src_user / "achievements" / "465307DA.toml";
+    WriteTextFile(src_save, "save_payload");
+    WriteTextFile(src_hdr, "hdr_payload");
+    WriteTextFile(src_prof, "prof_payload");
+    WriteTextFile(src_ach, "ach_payload");
+    WriteTextFile(src_user / "cache" / "shaders" / "465307DA.xsh", "cache_data");
+    WriteTextFile(src_user / "console_history.txt", "history");
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = exe_dir;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "In-place migration reports migrated=true");
+    Expect(res.files_copied == 4, "In-place migration copied 4 save/profile/ach files");
+    Expect(res.warnings.empty(), "In-place migration has no warnings");
+    Expect(acfa::ArePathsEquivalent(res.source_user_root, src_user),
+           "In-place migration selected exe_dir/user");
+    Expect(ReadAllText(target / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT") == "save_payload",
+           "In-place migrated save matches");
+    Expect(std::filesystem::exists(target / "B13EBABEBABEBABE" / "465307DA" / "Headers" / "00000001" / "GAMEDAT0000.header"),
+           "In-place migrated header exists");
+    Expect(std::filesystem::exists(target / "465307DA" / "profile" / "user.dat"),
+           "In-place migrated profile exists");
+    Expect(std::filesystem::exists(target / "achievements" / "465307DA.toml"),
+           "In-place migrated achievements exists");
+    Expect(!std::filesystem::exists(target / "cache"),
+           "In-place migration skips cache/");
+    Expect(!std::filesystem::exists(target / "console_history.txt"),
+           "In-place migration skips console_history.txt");
+    Expect(std::filesystem::exists(src_save),
+           "In-place migration preserves original source save");
+  }
+
+  // 4 & 5. Sibling + double-nested Windows "Extract All" builds:
+  //    selects newer save by last_write_time even when older build has newer cache/.
+  //    Also verifies grandparent scan when new build itself is double-nested.
+  {
+    const auto downloads = root / "case_downloads" / "Downloads";
+    const auto old_dir = downloads / "ACFA-Recomp-v0.1.0-win-x64";
+    const auto old_save = old_dir / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    const auto old_cache = old_dir / "user" / "cache" / "shaders" / "465307DA.xsh";
+    WriteTextFile(old_save, "old_save");
+    WriteTextFile(old_cache, "new_cache_in_old_build");
+    SetWriteTimeOffset(old_save, std::chrono::hours(-2));
+    SetWriteTimeOffset(old_cache, std::chrono::minutes(-1));
+
+    const auto newer_nested = downloads / "ACFA-Recomp-v0.1.1-win-x64" / "ACFA-Recomp-v0.1.1-win-x64";
+    const auto newer_save = newer_nested / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    WriteTextFile(newer_save, "newer_nested_save");
+    SetWriteTimeOffset(newer_save, std::chrono::hours(-1));
+
+    const auto new_exe_dir = downloads / "ACFA-Recomp-v0.1.2-win-x64" / "ACFA-Recomp-v0.1.2-win-x64";
+    std::filesystem::create_directories(new_exe_dir, ec);
+    const auto target = root / "case_downloads" / "central_user";
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = new_exe_dir;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "Grandparent/nested sibling migration succeeded");
+    Expect(acfa::ArePathsEquivalent(res.source_user_root, newer_nested / "user"),
+           "Picked newer double-nested save over older build with newer cache");
+    Expect(ReadAllText(target / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT") == "newer_nested_save",
+           "Migrated content matches newer double-nested save");
+  }
+
+  // 6. game_data_root discovery (CustomDir/OldBuild/assets -> CustomDir/OldBuild/user).
+  {
+    const auto case_dir = root / "case_game_root";
+    const auto old_assets = case_dir / "CustomDir" / "OldBuild" / "assets";
+    const auto old_user = case_dir / "CustomDir" / "OldBuild" / "user";
+    std::filesystem::create_directories(old_assets, ec);
+    WriteTextFile(old_user / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "from_game_root");
+    const auto exe_dir = case_dir / "Elsewhere" / "NewBuild";
+    std::filesystem::create_directories(exe_dir, ec);
+    const auto target = case_dir / "central_user";
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = exe_dir;
+    opts.game_data_root = old_assets;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "game_data_root discovery migrated save");
+    Expect(acfa::ArePathsEquivalent(res.source_user_root, old_user),
+           "game_data_root discovery chose OldBuild/user");
+  }
+
+  // 7. Dev repo discovery (acfa_manifest.toml in ancestor -> <repo_root>/user).
+  {
+    const auto repo = root / "case_repo" / "Repo";
+    WriteTextFile(repo / "acfa_manifest.toml", "[project]\nname = \"acfa\"\n");
+    WriteTextFile(repo / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "from_repo");
+    const auto exe_dir = repo / "out" / "build" / "win-amd64" / "Release";
+    std::filesystem::create_directories(exe_dir, ec);
+    const auto target = root / "case_repo" / "central_user";
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = exe_dir;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "Dev repo discovery migrated save");
+    Expect(acfa::ArePathsEquivalent(res.source_user_root, repo / "user"),
+           "Dev repo discovery chose <repo_root>/user");
+  }
+
+  // 8. No-op when target_user_root already contains save files.
+  {
+    const auto case_dir = root / "case_noop";
+    const auto target = case_dir / "central_user";
+    const auto target_save = target / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    WriteTextFile(target_save, "existing_central_save");
+    const auto exe_dir = case_dir / "NewBuild";
+    WriteTextFile(exe_dir / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "older_legacy_save");
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = exe_dir;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(!res.migrated, "No-op when central dir already has saves");
+    Expect(ReadAllText(target_save) == "existing_central_save",
+           "Existing central save was not overwritten");
+  }
+
+  // 9. Still migrates when target_user_root exists with ONLY cache/ and console_history.txt.
+  {
+    const auto case_dir = root / "case_target_cache_only";
+    const auto target = case_dir / "central_user";
+    WriteTextFile(target / "cache" / "shaders" / "465307DA.xsh", "target_cache");
+    WriteTextFile(target / "console_history.txt", "target_hist");
+    const auto exe_dir = case_dir / "OldBuild";
+    WriteTextFile(exe_dir / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "migrated_save");
+
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = exe_dir;
+    opts.use_default_system_roots = false;
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "Migrates when target only contains cache/history");
+    Expect(ReadAllText(target / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT") == "migrated_save",
+           "Save copied into target that previously only had cache");
+  }
+
+  // 10. ExtractLegacyUserRootsFromExecutablePaths finds <dir>/user for acfa.exe
+  //     and acfa_launcher.exe while ignoring unrelated executables.
+  {
+    const auto case_dir = root / "case_exe_history";
+    const auto dir_a = case_dir / "CustomDrive" / "RandomFolderA";
+    const auto dir_b = case_dir / "AnotherDir" / "RenamedBuild";
+    const auto dir_other = case_dir / "SomeOtherApp";
+    WriteTextFile(dir_a / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "from_acfa_exe");
+    WriteTextFile(dir_b / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT",
+                  "from_launcher_exe");
+    WriteTextFile(dir_other / "user" / "dummy.txt", "unrelated");
+
+    const auto found = acfa::ExtractLegacyUserRootsFromExecutablePaths({
+        dir_a / "acfa.exe",
+        dir_b / "ACFA_LAUNCHER.EXE",
+        dir_other / "notepad.exe",
+    });
+    Expect(found.size() == 2, "ExtractLegacyUserRootsFromExecutablePaths found exactly 2 roots");
+    Expect(acfa::ArePathsEquivalent(found[0], dir_a / "user"),
+           "ExtractLegacyUserRootsFromExecutablePaths found acfa.exe user dir");
+    Expect(acfa::ArePathsEquivalent(found[1], dir_b / "user"),
+           "ExtractLegacyUserRootsFromExecutablePaths found acfa_launcher.exe user dir");
+  }
+
+  // 11. Container directory scan + broader AC:FA folder name matching (Games/AC4A, Emulators/For Answer).
+  {
+    const auto case_dir = root / "case_containers";
+    const auto scan_root = case_dir / "FakeDrive";
+    const auto ac4a_save = scan_root / "Games" / "AC4A" / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    const auto fa_save = scan_root / "Emulators" / "For Answer" / "user" / "B13EBABEBABEBABE" / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    WriteTextFile(ac4a_save, "ac4a_old");
+    WriteTextFile(fa_save, "for_answer_newer");
+    SetWriteTimeOffset(ac4a_save, std::chrono::hours(-2));
+    SetWriteTimeOffset(fa_save, std::chrono::hours(-1));
+
+    const auto target = case_dir / "central_user";
+    acfa::SaveMigrationOptions opts;
+    opts.exe_dir = case_dir / "NewPortable";
+    opts.use_default_system_roots = false;
+    opts.extra_scan_roots.push_back(scan_root);
+    const auto res = acfa::MigrateLegacySavesIfNeeded(target, opts);
+    Expect(res.migrated, "Container scan migrated save");
+    Expect(acfa::ArePathsEquivalent(res.source_user_root, scan_root / "Emulators" / "For Answer" / "user"),
+           "Container scan picked newer 'Emulators/For Answer/user'");
+  }
+
+  // 12. ResolveUserRootFromPickedFolder handles build root, outer wrapper, user/, XUID, TitleID, slot,
+  //     and rejects unrelated empty folders.
+  {
+    const auto case_dir = root / "case_resolve_picked";
+    const auto wrapper = case_dir / "Wrapper";
+    const auto build_dir = wrapper / "ACFA-v0.1.1";
+    const auto user_dir = build_dir / "user";
+    const auto xuid_dir = user_dir / "B13EBABEBABEBABE";
+    const auto title_dir = xuid_dir / "465307DA";
+    const auto slot_dir = title_dir / "00000001" / "GAMEDAT0000";
+    WriteTextFile(slot_dir / "APGD.DAT", "picked_payload");
+
+    const auto unrelated = case_dir / "Unrelated";
+    std::filesystem::create_directories(unrelated, ec);
+
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(build_dir), user_dir),
+           "ResolveUserRootFromPickedFolder handles build root");
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(wrapper), user_dir),
+           "ResolveUserRootFromPickedFolder handles outer wrapper");
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(user_dir), user_dir),
+           "ResolveUserRootFromPickedFolder handles user dir");
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(xuid_dir), user_dir),
+           "ResolveUserRootFromPickedFolder handles XUID dir");
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(title_dir), user_dir),
+           "ResolveUserRootFromPickedFolder handles TitleID dir");
+    Expect(acfa::ArePathsEquivalent(acfa::ResolveUserRootFromPickedFolder(slot_dir), user_dir),
+           "ResolveUserRootFromPickedFolder handles save slot dir");
+    Expect(acfa::ResolveUserRootFromPickedFolder(unrelated).empty(),
+           "ResolveUserRootFromPickedFolder rejects unrelated folder");
+  }
+
+  // 13. ImportSavesFromUserRoot with overwrite_existing=true backs up central saves first.
+  {
+    const auto case_dir = root / "case_backup_replace";
+    const auto target = case_dir / "central_user";
+    const auto src = case_dir / "old_user";
+    const auto rel = std::filesystem::path("B13EBABEBABEBABE") / "465307DA" / "00000001" / "GAMEDAT0000" / "APGD.DAT";
+    WriteTextFile(target / rel, "old_central_save");
+    WriteTextFile(src / rel, "imported_replacement_save");
+
+    std::filesystem::path backup_dir;
+    const auto res = acfa::ImportSavesFromUserRoot(src, target, /*overwrite_existing=*/true,
+                                                   &backup_dir);
+    Expect(res.migrated, "Backup+replace import succeeded");
+    Expect(!backup_dir.empty(), "Backup directory was created");
+    Expect(ReadAllText(backup_dir / rel) == "old_central_save",
+           "Backup contains previous central save");
+    Expect(ReadAllText(target / rel) == "imported_replacement_save",
+           "Central save was replaced with imported save");
+    Expect(ReadAllText(src / rel) == "imported_replacement_save",
+           "Source save remained intact");
+  }
+
+  // 14. Save prompt dismissal marker round-trip.
+  {
+    const auto case_dir = root / "case_prompt_marker";
+    const auto target = case_dir / "central_user";
+    Expect(!acfa::HasSaveImportPromptBeenDismissed(target),
+           "Prompt marker initially not dismissed");
+    acfa::MarkSaveImportPromptDismissed(target);
+    Expect(acfa::HasSaveImportPromptBeenDismissed(target),
+           "Prompt marker reports dismissed after marking");
+  }
+}
+
+void TestUpdaterCore(const std::filesystem::path& temp_dir) {
+  using acfa_launcher::ApplyStagedUpdate;
+  using acfa_launcher::ApplyUpdateOptions;
+  using acfa_launcher::CompareVersions;
+  using acfa_launcher::FindExtractedPayloadRoot;
+  using acfa_launcher::IsSafeTempCleanupPath;
+  using acfa_launcher::ParseGitHubReleaseJson;
+  using acfa_launcher::ParseSemanticVersion;
+  using acfa_launcher::ReleaseAsset;
+  using acfa_launcher::ReleaseInfo;
+  using acfa_launcher::SelectBestReleaseAsset;
+  using acfa_launcher::UnpackZipArchive;
+
+  // 1. SemVer parsing & comparison
+  {
+    const auto v010 = ParseSemanticVersion("v0.1.0");
+    const auto v011 = ParseSemanticVersion("0.1.1");
+    const auto v012a = ParseSemanticVersion("v0.1.2-alpha.1");
+    const auto v012b = ParseSemanticVersion("v0.1.2-beta.1");
+    const auto v012t = ParseSemanticVersion("v0.1.2-test");
+    const auto v012 = ParseSemanticVersion("V0.1.2.0");
+    const auto v012_eq = ParseSemanticVersion("0.1.2");
+    const auto v020 = ParseSemanticVersion("0.2.0+build.42");
+    const auto v100 = ParseSemanticVersion("v1.0.0");
+
+    Expect(v010.valid && v011.valid && v012a.valid && v012b.valid && v012t.valid &&
+               v012.valid && v012_eq.valid && v020.valid && v100.valid,
+           "Valid SemVer strings parse successfully");
+    Expect(CompareVersions(v010, v011) < 0, "0.1.0 < 0.1.1");
+    Expect(CompareVersions(v011, v012a) < 0, "0.1.1 < 0.1.2-alpha.1");
+    Expect(CompareVersions(v012a, v012b) < 0, "0.1.2-alpha.1 < 0.1.2-beta.1");
+    Expect(CompareVersions(v012b, v012t) < 0, "0.1.2-beta.1 < 0.1.2-test");
+    Expect(CompareVersions(v012t, v012) < 0, "0.1.2-test < 0.1.2");
+    Expect(CompareVersions(v012, v012_eq) == 0, "V0.1.2.0 == 0.1.2");
+    Expect(CompareVersions(v012, v020) < 0, "0.1.2 < 0.2.0");
+    Expect(CompareVersions(v020, v100) < 0, "0.2.0 < 1.0.0");
+
+    Expect(!ParseSemanticVersion("").valid, "Empty version invalid");
+    Expect(!ParseSemanticVersion("v").valid, "Bare 'v' invalid");
+    Expect(!ParseSemanticVersion("abc").valid, "Non-numeric version invalid");
+    Expect(!ParseSemanticVersion("1.2-").valid, "Empty prerelease invalid");
+    Expect(!ParseSemanticVersion("1").valid, "Single component version invalid");
+  }
+
+  // 2. GitHub release JSON parsing & asset selection
+  {
+    const std::string json = R"({
+      "tag_name": "v0.1.3",
+      "name": "AC:FA Recomp v0.1.3",
+      "html_url": "https://github.com/fromsoftserve/ACFA-Recomp/releases/tag/v0.1.3",
+      "draft": false,
+      "prerelease": false,
+      "author": { "login": "fromsoftserve", "name": "Nested Author Name" },
+      "body": "Line 1 with \"quotes\"\nLine 2 \\ slash \u2014 dash",
+      "assets": [
+        {
+          "name": "checksums.txt",
+          "browser_download_url": "https://github.com/fromsoftserve/ACFA-Recomp/releases/download/v0.1.3/checksums.txt",
+          "size": 128
+        },
+        {
+          "name": "ACFA-Recomp-v0.1.3-linux-x64.zip",
+          "browser_download_url": "https://github.com/fromsoftserve/ACFA-Recomp/releases/download/v0.1.3/ACFA-Recomp-v0.1.3-linux-x64.zip",
+          "size": 123456
+        },
+        {
+          "name": "ACFA-Recomp-v0.1.3-win-x64.zip",
+          "browser_download_url": "https://github.com/fromsoftserve/ACFA-Recomp/releases/download/v0.1.3/ACFA-Recomp-v0.1.3-win-x64.zip",
+          "size": 24000000
+        }
+      ]
+    })";
+    ReleaseInfo info;
+    std::string err;
+    Expect(ParseGitHubReleaseJson(json, &info, &err), "ParseGitHubReleaseJson succeeded");
+    Expect(info.tag_name == "v0.1.3", "Release tag_name matches");
+    Expect(info.name == "AC:FA Recomp v0.1.3", "Top-level name not shadowed by nested author.name");
+    Expect(!info.draft && !info.prerelease, "Release flags parsed");
+    Expect(info.version.valid && info.version.major == 0 && info.version.minor == 1 &&
+               info.version.patch == 3,
+           "Release semantic version parsed");
+    Expect(info.selected_asset.name == "ACFA-Recomp-v0.1.3-win-x64.zip",
+           "Selected win-x64 zip asset");
+    Expect(info.selected_asset.size == 24000000ULL, "Selected asset size parsed");
+
+    // Reject non-HTTPS download URLs
+    std::vector<ReleaseAsset> insecure = {
+        {"ACFA-Recomp-v0.1.3-win-x64.zip", "http://example.com/bad.zip", 100}};
+    Expect(SelectBestReleaseAsset(insecure).download_url.empty(),
+           "Insecure HTTP asset URL rejected");
+
+    // Reject malformed JSON cleanly
+    ReleaseInfo bad_info;
+    Expect(!ParseGitHubReleaseJson("{invalid json", &bad_info, &err),
+           "Malformed JSON rejected");
+  }
+
+  // 3. ZIP unpack & payload root discovery (nested wrapper dir matching package_release.ps1)
+  {
+    const auto upd_root = temp_dir / "updater_zip_test";
+    std::error_code ec;
+    std::filesystem::remove_all(upd_root, ec);
+
+    const auto src_wrap = upd_root / "src_wrap" / "ACFA-Recomp-v0.1.3-win-x64";
+    WriteTextFile(src_wrap / "acfa_launcher.exe", "new_launcher_bin");
+    WriteTextFile(src_wrap / "acfa.exe", "new_acfa_bin");
+    WriteTextFile(src_wrap / "acfa.toml", "[title]\ngame_root = \"\"\n");
+    WriteTextFile(src_wrap / "licenses" / "rexglue" / "LICENSE", "BSD-3-Clause");
+
+    const auto zip_path = upd_root / "ACFA-Recomp-v0.1.3-win-x64.zip";
+    const auto extract_dir = upd_root / "extracted";
+
+    std::wstring ps_cmd =
+        L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+        L"\"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        L"[System.IO.Compression.ZipFile]::CreateFromDirectory('" +
+        src_wrap.wstring() + L"', '" + zip_path.wstring() +
+        L"', [System.IO.Compression.CompressionLevel]::Optimal, $true)\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(ps_cmd.begin(), ps_cmd.end());
+    cmd_buf.push_back(L'\0');
+    const BOOL created = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+                                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    Expect(created != FALSE, "Launched PowerShell to create test zip");
+    if (created) {
+      WaitForSingleObject(pi.hProcess, INFINITE);
+      DWORD exit_code = 1;
+      GetExitCodeProcess(pi.hProcess, &exit_code);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      Expect(exit_code == 0, "Test zip creation succeeded");
+    }
+
+    std::string unpack_err;
+    Expect(UnpackZipArchive(zip_path, extract_dir, &unpack_err), "UnpackZipArchive succeeded");
+    const auto payload_root = FindExtractedPayloadRoot(extract_dir);
+    Expect(!payload_root.empty(), "FindExtractedPayloadRoot unwrapped single top-level dir");
+    Expect(payload_root.filename() == "ACFA-Recomp-v0.1.3-win-x64",
+           "Payload root matches wrapper folder name");
+
+    // 4. ApplyStagedUpdate preserving user acfa.toml and untouched user files
+    const auto target_dir = upd_root / "install";
+    WriteTextFile(target_dir / "acfa_launcher.exe", "old_launcher_bin");
+    WriteTextFile(target_dir / "acfa.exe", "old_acfa_bin");
+    WriteTextFile(target_dir / "acfa.toml", "[title]\ngame_root = \"D:/MyGames/ACFA.iso\"\n");
+    WriteTextFile(target_dir / "acfa_f6_settings.ini", "[gtao]\ngtao_enabled=1\n");
+    WriteTextFile(target_dir / "launcher_bg.jpg", "custom_bg");
+    WriteTextFile(target_dir / "assets" / "default.xex", "XEX2_USER");
+
+    ApplyUpdateOptions opts;
+    opts.source_dir = payload_root;
+    opts.target_dir = target_dir;
+    opts.preserve_existing_acfa_toml = true;
+    opts.max_retries_per_file = 2;
+    opts.retry_delay_ms = 10;
+    const auto apply_res = ApplyStagedUpdate(opts);
+    Expect(apply_res.ok, "ApplyStagedUpdate succeeded");
+    Expect(apply_res.files_skipped == 1, "Existing acfa.toml was skipped");
+    Expect(apply_res.files_copied == 3, "Copied 3 non-config payload files");
+    Expect(ReadAllText(target_dir / "acfa_launcher.exe") == "new_launcher_bin",
+           "acfa_launcher.exe replaced");
+    Expect(ReadAllText(target_dir / "acfa.exe") == "new_acfa_bin", "acfa.exe replaced");
+    Expect(ReadAllText(target_dir / "licenses" / "rexglue" / "LICENSE") == "BSD-3-Clause",
+           "Nested license file copied");
+    Expect(ReadAllText(target_dir / "acfa.toml").find("D:/MyGames/ACFA.iso") != std::string::npos,
+           "User acfa.toml preserved");
+    Expect(ReadAllText(target_dir / "acfa_f6_settings.ini").find("gtao_enabled=1") != std::string::npos,
+           "User acfa_f6_settings.ini untouched");
+    Expect(ReadAllText(target_dir / "launcher_bg.jpg") == "custom_bg",
+           "User launcher_bg.jpg untouched");
+    Expect(ReadAllText(target_dir / "assets" / "default.xex") == "XEX2_USER",
+           "User assets/default.xex untouched");
+
+    // Fresh install dir without acfa.toml DOES receive template acfa.toml
+    const auto fresh_dir = upd_root / "fresh_install";
+    ApplyUpdateOptions fresh_opts = opts;
+    fresh_opts.target_dir = fresh_dir;
+    const auto fresh_res = ApplyStagedUpdate(fresh_opts);
+    Expect(fresh_res.ok, "Fresh ApplyStagedUpdate succeeded");
+    Expect(fresh_res.files_skipped == 0, "Fresh install skipped 0 files");
+    Expect(std::filesystem::exists(fresh_dir / "acfa.toml"),
+           "Fresh install received template acfa.toml");
+  }
+
+  // 5. Flat zip layout & invalid payload check
+  {
+    const auto flat_dir = temp_dir / "updater_flat";
+    std::error_code ec;
+    std::filesystem::remove_all(flat_dir, ec);
+    WriteTextFile(flat_dir / "acfa_launcher.exe", "flat");
+    Expect(FindExtractedPayloadRoot(flat_dir) == flat_dir,
+           "FindExtractedPayloadRoot accepts flat layout");
+
+    const auto empty_dir = temp_dir / "updater_empty";
+    std::filesystem::create_directories(empty_dir, ec);
+    Expect(FindExtractedPayloadRoot(empty_dir).empty(),
+           "FindExtractedPayloadRoot rejects directory without acfa_launcher.exe");
+  }
+
+  // 6. Cleanup path safety validation
+  {
+    const auto sys_tmp = std::filesystem::temp_directory_path();
+    Expect(IsSafeTempCleanupPath(sys_tmp / "ACFA-Recomp-Update-12345"),
+           "Accepts valid staging temp path");
+    Expect(!IsSafeTempCleanupPath(sys_tmp), "Rejects temp root itself");
+    Expect(!IsSafeTempCleanupPath(sys_tmp / "other_folder"),
+           "Rejects non-updater folder in temp");
+    Expect(!IsSafeTempCleanupPath(std::filesystem::path("C:\\Windows")),
+           "Rejects C:\\Windows");
+    Expect(!IsSafeTempCleanupPath(sys_tmp / "ACFA-Recomp-Update-12345" / ".."),
+           "Rejects parent traversal path");
+  }
+
+  // 7. Release notes Markdown formatter
+  {
+    using acfa_launcher::FormatReleaseNotesForDisplay;
+    Expect(FormatReleaseNotesForDisplay("") == "No release notes were provided for this release.",
+           "Empty release notes fallback");
+    Expect(FormatReleaseNotesForDisplay("   \n\t ") ==
+               "No release notes were provided for this release.",
+           "Whitespace-only release notes fallback");
+
+    const std::string md =
+        "## What's New\n"
+        "- **Updater**: Added [GitHub Releases](https://github.com/fromsoftserve/ACFA-Recomp/releases) check\n"
+        "* Preserves `acfa_f6_settings.ini` and `acfa.toml`\n\n\n"
+        "```ini\n"
+        "gtao_enabled=1\n"
+        "```\n"
+        "---\n"
+        "### Fixes\n"
+        "+ Fixed keyboard prompt hang\n";
+    const std::string formatted = FormatReleaseNotesForDisplay(md);
+    Expect(formatted.find("\r\n") != std::string::npos, "Uses CRLF line endings");
+    Expect(formatted.find("##") == std::string::npos, "Strips heading markers");
+    Expect(formatted.find("**") == std::string::npos, "Strips bold markers");
+    Expect(formatted.find('`') == std::string::npos, "Strips inline backticks");
+    Expect(formatted.find("```") == std::string::npos, "Strips code fence markers");
+    Expect(formatted.find("GitHub Releases") != std::string::npos, "Preserves link label");
+    Expect(formatted.find("https://github.com/fromsoftserve/ACFA-Recomp/releases") ==
+               std::string::npos,
+           "Strips link URL syntax");
+    Expect(formatted.find("acfa_f6_settings.ini") != std::string::npos,
+           "Preserves underscores in filenames");
+    Expect(formatted.find("acfa.toml") != std::string::npos, "Preserves acfa.toml");
+    Expect(formatted.find("\xE2\x80\xA2 Updater:") != std::string::npos,
+           "Converts '-' list item to bullet");
+    Expect(formatted.find("\xE2\x80\xA2 Preserves") != std::string::npos,
+           "Converts '*' list item to bullet");
+    Expect(formatted.find("\xE2\x80\xA2 Fixed keyboard prompt hang") != std::string::npos,
+           "Converts '+' list item to bullet");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -496,6 +1075,8 @@ int main() {
   TestExtractedFolderValidation(temp_dir);
   TestConfigRoundTripAndPreservation(temp_dir);
   TestSsaaEffectiveResolutionAndRoundTrip(temp_dir);
+  TestSavePathsAndMigration(temp_dir);
+  TestUpdaterCore(temp_dir);
 
   std::filesystem::remove_all(temp_dir, ec);
 

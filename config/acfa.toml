@@ -3,6 +3,11 @@
 # All settings below are commented out by default so the built-in kTitle
 # defaults in src/main.cpp remain active. Uncomment any key to override it.
 
+# [app]
+# # Central directory for save files, profile data, and achievements.
+# # Defaults to %APPDATA%/ACFA-Recomp/user on Windows. Uncomment to override.
+# user_root = ""
+
 # [gpu]
 # # Graphics backend driver: "any", "d3d12", or "vulkan"
 # driver = "any"

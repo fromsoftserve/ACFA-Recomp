@@ -15,6 +15,7 @@
 #include <commctrl.h>
 #include <objbase.h>
 #include <objidl.h>
+#include <shellapi.h>
 
 #include <algorithm>
 namespace Gdiplus {
@@ -23,11 +24,26 @@ using std::min;
 }  // namespace Gdiplus
 #include <gdiplus.h>
 
+#include <string>
+
 #include "launcher_window.h"
+#include "updater.h"
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
   // Runtime fallback in case the executable is launched without an embedded manifest.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+  std::string updated_to_version;
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (argv != nullptr) {
+    const auto helper_exit =
+        acfa_launcher::HandleUpdaterCommandLine(argc, argv, &updated_to_version);
+    LocalFree(argv);
+    if (helper_exit.has_value()) {
+      return *helper_exit;
+    }
+  }
 
   const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   if (FAILED(com_hr)) {
@@ -53,6 +69,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
   int exit_code = 0;
   {
     acfa_launcher::LauncherWindow window;
+    if (!updated_to_version.empty()) {
+      window.SetUpdatedToVersion(updated_to_version);
+    }
     if (!window.Create(instance)) {
       MessageBoxW(nullptr, L"Failed to create launcher window.", L"AC:FA Launcher Error",
                   MB_OK | MB_ICONERROR);

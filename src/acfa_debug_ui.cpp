@@ -40,7 +40,7 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "1: Linear Depth",
     "2: Normals",
     "3: 3D World Grid",
-    "4: Motion Vectors",
+    "4: Motion Vectors (Dynamic+Camera)",
     "5: Shadow Maps",
     "6: Scene Color",
     "7: Raw Depth",
@@ -48,8 +48,8 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "9: Blurred Bitmask GTAO",
     "10: Phase 2 Split Wipe",
     "11: Contact Shadows Mask",
-    "12: RUBICON-AA Reactive / Disocc",
-    "13: RUBICON-AA Split Wipe",
+    "12: RUBICON-SR Reactive / Disocc / DynMV",
+    "13: RUBICON-SR Split Wipe",
     "14: Volumetric Light Shafts",
     "15: Volumetric Fog Split Wipe",
     "16: SMAA Edges",
@@ -295,6 +295,15 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "image_temperature=" << bridge.image_temperature.load(std::memory_order_relaxed) << '\n';
   out << "image_tint=" << bridge.image_tint.load(std::memory_order_relaxed) << '\n';
 
+  out << "\n[sharpen]\n";
+  out << "sharpen_mode=" << bridge.sharpen_mode.load(std::memory_order_relaxed) << '\n';
+  out << "sharpen_strength=" << bridge.sharpen_strength.load(std::memory_order_relaxed) << '\n';
+  out << "sharpen_noise_floor=" << bridge.sharpen_noise_floor.load(std::memory_order_relaxed)
+      << '\n';
+  out << "sharpen_edge_protect=" << bridge.sharpen_edge_protect.load(std::memory_order_relaxed)
+      << '\n';
+  out << "sharpen_halo_limit=" << bridge.sharpen_halo_limit.load(std::memory_order_relaxed) << '\n';
+
   out << "\n[ssaa]\n";
   out << "ssaa_filter=" << bridge.ssaa_filter.load(std::memory_order_relaxed) << '\n';
   out << "ssaa_sharpness=" << bridge.ssaa_sharpness.load(std::memory_order_relaxed) << '\n';
@@ -336,6 +345,12 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << '\n';
   out << "rubicon_aa_vfx_reactive="
       << bridge.rubicon_aa_vfx_reactive.load(std::memory_order_relaxed) << '\n';
+  out << "\n[rubicon_sr]\n";
+  out << "rubicon_sr_mode=" << bridge.rubicon_sr_mode.load(std::memory_order_relaxed) << '\n';
+  out << "rubicon_sr_dynamic_mv=" << bridge.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed)
+      << '\n';
+  out << "rubicon_sr_mip_bias=" << bridge.rubicon_sr_mip_bias.load(std::memory_order_relaxed)
+      << '\n';
 
   out << "\n[volumetric_fog]\n";
   out << "volfog_enabled=" << bridge.volfog_enabled.load(std::memory_order_relaxed) << '\n';
@@ -555,6 +570,22 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     } else if (key == "image_tint") {
       ParseAndStoreFloat(val, 0.50f, 1.50f, bridge.image_tint);
     }
+    // [sharpen]
+    else if (key == "sharpen_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.sharpen_mode);
+    } else if (key == "sharpen_strength") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.sharpen_strength);
+    } else if (key == "sharpen_noise_floor") {
+      ParseAndStoreFloat(val, 0.002f, 0.060f, bridge.sharpen_noise_floor);
+    } else if (key == "sharpen_edge_protect") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.sharpen_edge_protect);
+    } else if (key == "sharpen_halo_limit") {
+      ParseAndStoreFloat(val, 0.000f, 0.150f, bridge.sharpen_halo_limit);
+    } else if (key == "sharpen_debug_mask") {
+      bridge.sharpen_debug_mask.store(0u, std::memory_order_relaxed);
+    } else if (key == "sharpen_split_compare") {
+      bridge.sharpen_split_compare.store(0u, std::memory_order_relaxed);
+    }
     // [smaa]
     else if (key == "smaa_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.smaa_enabled);
@@ -592,6 +623,14 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreFloat(val, 0.75f, 2.50f, bridge.rubicon_aa_clamp_gamma);
     } else if (key == "rubicon_aa_vfx_reactive") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.rubicon_aa_vfx_reactive);
+    }
+    // [rubicon_sr]
+    else if (key == "rubicon_sr_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.rubicon_sr_mode);
+    } else if (key == "rubicon_sr_dynamic_mv") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rubicon_sr_dynamic_mv);
+    } else if (key == "rubicon_sr_mip_bias") {
+      ParseAndStoreFloat(val, -1.00f, 0.50f, bridge.rubicon_sr_mip_bias);
     }
     // [ssaa]
     else if (key == "ssaa_filter") {
@@ -828,6 +867,21 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                  std::memory_order_relaxed);
   bridge.image_tint.store(defaults.image_tint.load(std::memory_order_relaxed),
                           std::memory_order_relaxed);
+  // [sharpen]
+  bridge.sharpen_mode.store(defaults.sharpen_mode.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.sharpen_strength.store(defaults.sharpen_strength.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.sharpen_noise_floor.store(defaults.sharpen_noise_floor.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.sharpen_edge_protect.store(defaults.sharpen_edge_protect.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.sharpen_halo_limit.store(defaults.sharpen_halo_limit.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.sharpen_debug_mask.store(defaults.sharpen_debug_mask.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.sharpen_split_compare.store(defaults.sharpen_split_compare.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
   // [ssaa] (keep launcher ssaa_mode/ssaa_base_res/calibration intact)
   bridge.ssaa_filter.store(defaults.ssaa_filter.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
@@ -871,6 +925,13 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
       defaults.rubicon_aa_clamp_gamma.load(std::memory_order_relaxed), std::memory_order_relaxed);
   bridge.rubicon_aa_vfx_reactive.store(
       defaults.rubicon_aa_vfx_reactive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [rubicon_sr]
+  bridge.rubicon_sr_mode.store(defaults.rubicon_sr_mode.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.rubicon_sr_dynamic_mv.store(defaults.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.rubicon_sr_mip_bias.store(defaults.rubicon_sr_mip_bias.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
   // [volumetric_fog]
   bridge.volfog_enabled.store(defaults.volfog_enabled.load(std::memory_order_relaxed),
                               std::memory_order_relaxed);
@@ -1214,6 +1275,60 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::TextDisabled("Image Grade: Bypassed (Default 1.0 / Disabled)");
         }
         ImGui::PopID();
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Detail-Adaptive Sharpening (AC6 Port)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("sharpen");
+          static const char* const kSharpenModes[] = {
+              "Off",
+              "AMD FidelityFX CAS",
+              "Intelligent Detail-Adaptive",
+          };
+          int sh_mode = static_cast<int>(bridge->sharpen_mode.load(std::memory_order_relaxed));
+          sh_mode = std::clamp(sh_mode, 0, 2);
+          if (ImGui::Combo("Mode", &sh_mode, kSharpenModes, 3)) {
+            bridge->sharpen_mode.store(static_cast<uint32_t>(sh_mode), std::memory_order_relaxed);
+          }
+          SliderFloatWithRevert("Strength", bridge->sharpen_strength,
+                                defs.sharpen_strength.load(std::memory_order_relaxed), 0.00f,
+                                1.00f);
+          if (sh_mode == 2) {
+            SliderFloatWithRevert("Noise Floor", bridge->sharpen_noise_floor,
+                                  defs.sharpen_noise_floor.load(std::memory_order_relaxed), 0.002f,
+                                  0.060f, "%.3f", 0,
+                                  "Suppresses sharpening on flat sky, fog gradients, and noise");
+            SliderFloatWithRevert("Edge Protect", bridge->sharpen_edge_protect,
+                                  defs.sharpen_edge_protect.load(std::memory_order_relaxed), 0.00f,
+                                  1.00f, "%.2f", 0,
+                                  "Prevents ringing halos on already-crisp high-contrast edges");
+            SliderFloatWithRevert("Halo Limit", bridge->sharpen_halo_limit,
+                                  defs.sharpen_halo_limit.load(std::memory_order_relaxed), 0.000f,
+                                  0.150f, "%.3f", 0, "Maximum overshoot padding at hard edges");
+          }
+          bool sh_debug = bridge->sharpen_debug_mask.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Debug Gate Mask", &sh_debug)) {
+            bridge->sharpen_debug_mask.store(sh_debug ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          bool sh_split = bridge->sharpen_split_compare.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Split A/B Compare (L=Off | R=On)", &sh_split)) {
+            bridge->sharpen_split_compare.store(sh_split ? 1u : 0u, std::memory_order_relaxed);
+          }
+          const bool sh_applied =
+              bridge->sharpen_applied_this_frame.load(std::memory_order_relaxed) != 0;
+          const uint32_t sh_active =
+              bridge->sharpen_active_mode.load(std::memory_order_relaxed);
+          if (sh_applied && sh_active == 2u) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                               "Sharpen: Active (Intelligent)");
+          } else if (sh_applied && sh_active == 1u) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "Sharpen: Active (AMD CAS)");
+          } else {
+            ImGui::TextDisabled("Sharpen: Off");
+          }
+          ImGui::PopID();
+        }
         ImGui::EndTabItem();
       }
 
@@ -1425,22 +1540,37 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::PopID();
         }
 
-        if (ImGui::CollapsingHeader("RUBICON-AA (Native DLAA)")) {
+        if (ImGui::CollapsingHeader("RUBICON-SR (Temporal Upscaler & Native AA)")) {
           ImGui::PushID("rubicon_aa");
           bool aa_enabled = bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("Enable RUBICON-AA (100% Native AA)", &aa_enabled)) {
+          if (ImGui::Checkbox("Enable RUBICON-SR", &aa_enabled)) {
             bridge->rubicon_aa_enabled.store(aa_enabled ? 1u : 0u, std::memory_order_relaxed);
+          }
+          static constexpr const char* kSrModes[] = {
+              "Auto (Upscale to Display / Native AA)",
+              "Native AA (100% Pre-Tonemap HDR)",
+              "Upscale to Display",
+          };
+          int sr_mode = static_cast<int>(bridge->rubicon_sr_mode.load(std::memory_order_relaxed));
+          if (sr_mode < 0 || sr_mode > 2) sr_mode = 0;
+          if (ImGui::Combo("Mode", &sr_mode, kSrModes, 3)) {
+            bridge->rubicon_sr_mode.store(static_cast<uint32_t>(sr_mode),
+                                          std::memory_order_relaxed);
+          }
+          bool dyn_mv = bridge->rubicon_sr_dynamic_mv.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Dynamic Object Motion Vectors (GPU)", &dyn_mv)) {
+            bridge->rubicon_sr_dynamic_mv.store(dyn_mv ? 1u : 0u, std::memory_order_relaxed);
           }
           bool jitter_enabled =
               bridge->rubicon_aa_jitter_enabled.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("Subpixel Camera Jitter (16x Halton)", &jitter_enabled)) {
+          if (ImGui::Checkbox("Subpixel Camera Jitter (Halton)", &jitter_enabled)) {
             bridge->rubicon_aa_jitter_enabled.store(jitter_enabled ? 1u : 0u,
                                                     std::memory_order_relaxed);
           }
           SliderFloatWithRevert("Temporal Stability", bridge->rubicon_aa_stability,
                                 defs.rubicon_aa_stability.load(std::memory_order_relaxed), 0.50f,
                                 0.97f);
-          SliderFloatWithRevert("Deconv Sharpness", bridge->rubicon_aa_sharpness,
+          SliderFloatWithRevert("Sharpness (RCAS/Deconv)", bridge->rubicon_aa_sharpness,
                                 defs.rubicon_aa_sharpness.load(std::memory_order_relaxed), 0.00f,
                                 1.00f);
           SliderFloatWithRevert("Variance Clamp Gamma", bridge->rubicon_aa_clamp_gamma,
@@ -1449,19 +1579,42 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           SliderFloatWithRevert("VFX Reactive Strength", bridge->rubicon_aa_vfx_reactive,
                                 defs.rubicon_aa_vfx_reactive.load(std::memory_order_relaxed), 0.00f,
                                 2.00f);
+          SliderFloatWithRevert("Texture Mip LOD Bias", bridge->rubicon_sr_mip_bias,
+                                defs.rubicon_sr_mip_bias.load(std::memory_order_relaxed), -1.00f,
+                                0.50f, "%+.2f");
           const bool aa_applied =
               bridge->rubicon_aa_applied_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool sr_up =
+              bridge->rubicon_sr_upscale_active.load(std::memory_order_relaxed) != 0;
           const uint32_t aa_w = bridge->rubicon_aa_width.load(std::memory_order_relaxed);
           const uint32_t aa_h = bridge->rubicon_aa_height.load(std::memory_order_relaxed);
+          const uint32_t out_w = bridge->rubicon_sr_out_width.load(std::memory_order_relaxed);
+          const uint32_t out_h = bridge->rubicon_sr_out_height.load(std::memory_order_relaxed);
           const uint32_t aa_phase = bridge->rubicon_aa_jitter_phase.load(std::memory_order_relaxed);
+          const uint32_t phase_cnt =
+              bridge->rubicon_sr_jitter_phase_count.load(std::memory_order_relaxed);
+          const uint32_t dyn_draws = bridge->rubicon_sr_dyn_draws.load(std::memory_order_relaxed);
           const bool aa_pre_vfx =
               bridge->rubicon_aa_has_pre_vfx.load(std::memory_order_relaxed) != 0;
+          const bool pre_hud =
+              bridge->rubicon_sr_pre_hud_captured.load(std::memory_order_relaxed) != 0;
+          const float act_bias =
+              bridge->rubicon_sr_active_mip_bias.load(std::memory_order_relaxed);
           if (aa_applied) {
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
-                               "RUBICON-AA: Applied (%ux%u | Phase %u/16 | PreVFX: %s)", aa_w, aa_h,
-                               aa_phase, aa_pre_vfx ? "Yes" : "No");
+            if (sr_up) {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "RUBICON-SR: Upscale %ux%u -> %ux%u | DynMVs: %u | Phase %u/%u", aa_w, aa_h,
+                  out_w, out_h, dyn_draws, aa_phase, phase_cnt);
+            } else {
+              ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                                 "RUBICON-SR: Native AA %ux%u | DynMVs: %u | Phase %u/%u", aa_w,
+                                 aa_h, dyn_draws, aa_phase, phase_cnt);
+            }
+            ImGui::TextDisabled("MipBias: %+.2f | PreVFX: %s | PreHUD: %s", act_bias,
+                                aa_pre_vfx ? "Yes" : "No", pre_hud ? "Yes" : "No");
           } else {
-            ImGui::TextDisabled("RUBICON-AA: Idle");
+            ImGui::TextDisabled("RUBICON-SR: Idle");
           }
           ImGui::PopID();
         }
@@ -2024,6 +2177,22 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::Text("Scene Color: 0x%08X %ux%u fmt %u", color_addr, color_w, color_h, color_fmt);
           ImGui::Text("Shadow 0: 0x%08X %ux%u", s0_addr, s0_w, s0_h);
           ImGui::Text("Shadow 1: 0x%08X %ux%u", s1_addr, s1_w, s1_h);
+          if (bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0) {
+            const bool sr_up =
+                bridge->rubicon_sr_upscale_active.load(std::memory_order_relaxed) != 0;
+            const bool aa_app =
+                bridge->rubicon_aa_applied_this_frame.load(std::memory_order_relaxed) != 0;
+            const uint32_t in_w = bridge->rubicon_aa_width.load(std::memory_order_relaxed);
+            const uint32_t in_h = bridge->rubicon_aa_height.load(std::memory_order_relaxed);
+            const uint32_t out_w = bridge->rubicon_sr_out_width.load(std::memory_order_relaxed);
+            const uint32_t out_h = bridge->rubicon_sr_out_height.load(std::memory_order_relaxed);
+            const uint32_t dyn_draws = bridge->rubicon_sr_dyn_draws.load(std::memory_order_relaxed);
+            const bool pre_hud =
+                bridge->rubicon_sr_pre_hud_captured.load(std::memory_order_relaxed) != 0;
+            ImGui::Text("RUBICON-SR: %s %ux%u->%ux%u | DynMVs: %u | PreHUD: %s",
+                        aa_app ? (sr_up ? "Upscale" : "NativeAA") : "Idle", in_w, in_h, out_w,
+                        out_h, dyn_draws, pre_hud ? "Yes" : "No");
+          }
         }
         ImGui::EndTabItem();
       }
