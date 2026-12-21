@@ -235,6 +235,8 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
          "acfa.toml unrelated [gpu] key lost");
   Expect(toml1.find("native_2x_msaa = true") != std::string::npos,
          "acfa.toml native_2x_msaa = true missing");
+  Expect(toml1.find("disable_2x_msaa = true") != std::string::npos,
+         "acfa.toml disable_2x_msaa = true expected for kSmaa");
   Expect(toml1.find("swap_post_effect = \"none\"") != std::string::npos,
          "Expected swap_post_effect = \"none\" for kSmaa");
   Expect(toml1.find("anisotropic_override = 4") != std::string::npos,
@@ -258,6 +260,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(ini1.find("shadow_resolution_scale=2") != std::string::npos, "s1 shadow_resolution_scale=2");
   Expect(ini1.find("shadow_pcf_sync_grid=1") != std::string::npos, "s1 shadow_pcf_sync_grid=1");
   Expect(ini1.find("shadow_cascade_scale=1.750000") != std::string::npos, "s1 shadow_cascade_scale=1.750000 preserved");
+  Expect(ini1.find("shadow_filter_mode=2") != std::string::npos, "s1 shadow_filter_mode=2");
   Expect(ini1.find("shadow_pcss_enabled=1") != std::string::npos, "s1 shadow_pcss_enabled=1");
   Expect(ini1.find("volfog_enabled=1") != std::string::npos, "s1 volfog_enabled=1");
   Expect(ini1.find("disable_dof=1") != std::string::npos, "s1 disable_dof=1");
@@ -295,12 +298,15 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   const std::string toml2 = ReadAllText(acfa_toml);
   Expect(toml2.find("swap_post_effect = \"fxaa\"") != std::string::npos,
          "Expected swap_post_effect = \"fxaa\" for kFxaa");
+  Expect(toml2.find("disable_2x_msaa = true") != std::string::npos,
+         "Expected disable_2x_msaa = true for kFxaa");
   const std::string ini2 = ReadAllText(f6_ini);
   Expect(ini2.find("smaa_enabled=0") != std::string::npos, "s2 smaa_enabled=0");
   Expect(ini2.find("shadow_resolution_scale=1") != std::string::npos, "s2 shadow_resolution_scale=1");
   Expect(ini2.find("shadow_pcf_sync_grid=0") != std::string::npos, "s2 shadow_pcf_sync_grid=0");
   Expect(ini2.find("shadow_override_enabled=1") != std::string::npos, "s2 shadow_override_enabled=1 preserved");
   Expect(ini2.find("shadow_cascade_scale=1.750000") != std::string::npos, "s2 shadow_cascade_scale=1.750000 preserved");
+  Expect(ini2.find("shadow_filter_mode=1") != std::string::npos, "s2 shadow_filter_mode=1");
   Expect(ini2.find("shadow_pcss_enabled=0") != std::string::npos, "s2 shadow_pcss_enabled=0");
   Expect(ini2.find("volfog_enabled=0") != std::string::npos, "s2 volfog_enabled=0");
   Expect(ini2.find("disable_dof=0") != std::string::npos, "s2 disable_dof=0");
@@ -319,6 +325,8 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
          "Expected swap_post_effect = \"none\" for kMsaaOriginal");
   Expect(toml3.find("native_2x_msaa = true") != std::string::npos,
          "Expected native_2x_msaa = true for kMsaaOriginal");
+  Expect(toml3.find("disable_2x_msaa = false") != std::string::npos,
+         "Expected disable_2x_msaa = false for kMsaaOriginal");
   const std::string ini3 = ReadAllText(f6_ini);
   Expect(ini3.find("smaa_enabled=0") != std::string::npos, "s3 smaa_enabled=0");
   Expect(ini3.find("shadow_override_enabled=1") != std::string::npos, "s3 shadow_override_enabled preserved");

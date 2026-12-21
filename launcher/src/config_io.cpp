@@ -850,7 +850,11 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
     }
   }
 
-  if (const auto it = ini.find("shadow_pcss_enabled"); it != ini.end()) {
+  if (const auto it = ini.find("shadow_filter_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.nvidia_pcss = (*v == 2);
+    }
+  } else if (const auto it = ini.find("shadow_pcss_enabled"); it != ini.end()) {
     if (const auto b = ParseBool(it->second)) {
       settings.nvidia_pcss = *b;
     }
@@ -974,6 +978,8 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
       "gpu.xenos",
       {
           {"native_2x_msaa", "true"},
+          {"disable_2x_msaa",
+           settings.aa_mode == AaMode::kMsaaOriginal ? "false" : "true"},
           {"swap_post_effect",
            "\"" + AaModeToSwapPostEffect(settings.aa_mode) + "\""},
           {"present_aspect", "\"" + EscapeTomlString(present_aspect) + "\""},
@@ -1017,6 +1023,16 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
     ssaa_entries.emplace_back("ssaa_filter", "1");
   }
 
+  const IniMap existing_ini = ParseIniFlat(f6_settings_ini_path);
+  int existing_filter_mode = 1;
+  if (const auto it = existing_ini.find("shadow_filter_mode"); it != existing_ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      existing_filter_mode = *v;
+    }
+  }
+  const int shadow_filter_mode =
+      settings.nvidia_pcss ? 2 : (existing_filter_mode == 0 ? 0 : 1);
+
   std::vector<SectionUpdate> ini_updates = {
       {"gtao",
        {{"gtao_enabled",
@@ -1025,6 +1041,7 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        {
            {"shadow_resolution_scale", std::to_string(shadow_res_scale)},
            {"shadow_pcf_sync_grid", std::to_string(shadow_pcf_sync)},
+           {"shadow_filter_mode", std::to_string(shadow_filter_mode)},
            {"shadow_pcss_enabled", settings.nvidia_pcss ? "1" : "0"},
        }},
       {"volumetric_fog",

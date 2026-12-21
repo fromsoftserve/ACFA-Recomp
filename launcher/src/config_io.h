@@ -19,13 +19,13 @@ enum class AoMode {
 };
 
 enum class AaMode {
-  kMsaaOriginal,  // Default: native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=0
-  kFxaa,          // native_2x_msaa=true, swap_post_effect="fxaa", smaa_enabled=0, ssaa_mode=0
-  kSmaa,          // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=1, ssaa_mode=0
-  kSsaa125x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=1 (1.25x)
-  kSsaa150x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=2 (1.5x)
-  kSsaa200x,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=3 (2.0x)
-  kSsaaAuto,      // native_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=4 (Auto)
+  kMsaaOriginal,  // Default: native_2x_msaa=true, disable_2x_msaa=false, swap_post_effect="none", smaa_enabled=0, ssaa_mode=0
+  kFxaa,          // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="fxaa", smaa_enabled=0, ssaa_mode=0
+  kSmaa,          // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=1, ssaa_mode=0
+  kSsaa125x,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=1 (1.25x)
+  kSsaa150x,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=2 (1.5x)
+  kSsaa200x,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=3 (2.0x)
+  kSsaaAuto,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=4 (Auto)
 };
 
 struct EffectiveResolution {

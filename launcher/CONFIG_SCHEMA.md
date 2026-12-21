@@ -40,7 +40,8 @@ Both files are updated in-place, preserving all comments and unrelated keys.
 ### `[gpu.xenos]`
 | Key | Type | Values | Description |
 |-----|------|--------|-------------|
-| `native_2x_msaa` | bool | `true` | Kept enabled as the base MSAA pass for all launcher AA modes. |
+| `native_2x_msaa` | bool | `true` | Kept `true` so ReXGlue uses native 2× (not 4× emulation) when MSAA is enabled. |
+| `disable_2x_msaa` | bool | `false` \| `true` | `false` ONLY for Original (2x MSAA); `true` for FXAA, SMAA, and all SSAA modes (renders host 2× targets at 1× while keeping EDRAM tile layout intact). |
 | `swap_post_effect` | string | `"none"` \| `"fxaa"` | `"fxaa"` when FXAA is selected; `"none"` for Original MSAA or SMAA. |
 | `present_aspect` | string | `""` \| `"16:10"` | `"16:10"` for the Steam Deck preset; cleared for 16:9 presets. |
 
@@ -60,7 +61,8 @@ Written using `key=value` with no spaces around `=` to match `SaveF6Settings()` 
 | `[gtao]` | `gtao_enabled` | `0` \| `1` | `0` = Original, `1` = Bitmask GTAO |
 | `[shadows]` | `shadow_resolution_scale` | `1` \| `2` | `1` = Original (1920x1920), `2` = 2x (3840x3840) |
 | `[shadows]` | `shadow_pcf_sync_grid` | `0` \| `1` | `0` for 1920x1920, `1` for 3840x3840 |
-| `[shadows]` | `shadow_pcss_enabled` | `0` \| `1` | NVIDIA PCSS toggle (default `0`) |
+| `[shadows]` | `shadow_filter_mode` | `0` \| `1` \| `2` | `0` = Native 3x3 Bilinear, `1` = HW 5x5 Tent PCF (default), `2` = NVIDIA PCSS |
+| `[shadows]` | `shadow_pcss_enabled` | `0` \| `1` | Legacy NVIDIA PCSS toggle synced with `shadow_filter_mode=2` (default `0`) |
 | `[volumetric_fog]` | `volfog_enabled` | `0` \| `1` | Volumetric Fog toggle (default `0`) |
 | `[motion_blur]` | `disable_dof` | `0` \| `1` | Inverted: `0` = Depth of Field ON, `1` = OFF |
 | `[smaa]` | `smaa_enabled` | `0` \| `1` | `1` when SMAA is selected, else `0` |
