@@ -60,6 +60,7 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
 
   rex::u8* base = frame->base;
   constexpr rex::u32 kCascadeSplitsOffset = 0xC530;
+  constexpr rex::u32 kFadeOffset = 0xC548;  // 0xC548 = fade_start, 0xC54C = fade_range (meters)
   constexpr rex::u32 kBiasOffset = 0xC550;
   constexpr rex::u32 kCasterExtrusionOffset = 0xC570;
   constexpr rex::u32 kCameraFarOffset = 0x48;
@@ -67,6 +68,10 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   float cur[5];
   for (int i = 0; i < 5; ++i) {
     cur[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_mgr + kCascadeSplitsOffset + i * 4);
+  }
+  float cur_fade[2];
+  for (int i = 0; i < 2; ++i) {
+    cur_fade[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_mgr + kFadeOffset + i * 4);
   }
   float cur_bias[4];
   for (int i = 0; i < 4; ++i) {
@@ -81,6 +86,8 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   static rex::u32 last_mgr = 0;
   static float orig_splits[5] = {};
   static float last_written[5] = {};
+  static float orig_fade[2] = {};
+  static float last_written_fade[2] = {};
   static float orig_bias[4] = {};
   static float last_written_bias[4] = {};
   static float orig_extrusion = 0.0f;
@@ -91,6 +98,9 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     for (int i = 0; i < 5; ++i) {
       orig_splits[i] = cur[i];
     }
+    for (int i = 0; i < 2; ++i) {
+      orig_fade[i] = cur_fade[i];
+    }
     for (int i = 0; i < 4; ++i) {
       orig_bias[i] = cur_bias[i];
     }
@@ -100,6 +110,11 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     for (int i = 0; i < 5; ++i) {
       if (std::fabs(cur[i] - last_written[i]) > 1e-3f) {
         orig_splits[i] = cur[i];
+      }
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (std::fabs(cur_fade[i] - last_written_fade[i]) > 1e-3f) {
+        orig_fade[i] = cur_fade[i];
       }
     }
     for (int i = 0; i < 4; ++i) {
@@ -114,6 +129,7 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
 
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   float target[5];
+  float target_fade[2];
   float target_bias[4];
   float target_ext = orig_extrusion;
   if (bridge && bridge->shadow_override_enabled.load(std::memory_order_relaxed) != 0) {
@@ -128,6 +144,15 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     for (int i = 2; i < 5; ++i) {
       target[i] = std::max(std::min(orig_splits[i] * scale, max_dist), target[i - 1]);
     }
+    // Scale shadow fade start/range (0xC548/0xC54C) in proportion to splits[4] so extended
+    // cascades actually draw shadows further out instead of fading at vanilla 1700m while
+    // wasting Cascade 3 resolution on faded-out distant geometry.
+    const float far_scale =
+        (orig_splits[4] > 1.0f) ? std::clamp(target[4] / orig_splits[4], 1.0f, 4.0f) : scale;
+    target_fade[0] = (orig_fade[0] > 1.0f) ? std::min(orig_fade[0] * far_scale, max_dist)
+                                           : orig_fade[0];
+    target_fade[1] = (orig_fade[1] > 1.0f) ? std::min(orig_fade[1] * far_scale, max_dist)
+                                           : orig_fade[1];
     const float c0_scale =
         std::clamp(bridge->shadow_c0_bias_scale.load(std::memory_order_relaxed), 0.0f, 4.0f);
     const float c1_scale =
@@ -136,16 +161,22 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
         std::clamp(bridge->shadow_param_a_scale.load(std::memory_order_relaxed), 0.0f, 4.0f);
     const float param_b_scale =
         std::clamp(bridge->shadow_param_b_scale.load(std::memory_order_relaxed), 0.0f, 4.0f);
+    // Account for host shadow atlas resolution scaling (e.g. 2x -> 3840x3840 = half world texel
+    // size vs 720p Xbox 360) so Cascade Dist Scale does NOT over-inflate light-space depth bias
+    // and peter-pan/erase shadows on mountains and distant cliffs!
+    const float res_scale =
+        std::clamp(bridge->active_draw_res_scale.load(std::memory_order_relaxed), 1.0f, 4.0f);
     const float orig_c0_span = std::max(orig_splits[1] - orig_splits[0], 1.0f);
     const float active_c0_span = std::max(target[1] - target[0], 1.0f);
-    const float c0_auto_bias_scale = std::clamp(active_c0_span / orig_c0_span, 1.0f, 4.0f);
+    const float c0_auto_bias_scale =
+        std::clamp((active_c0_span / orig_c0_span) / res_scale, 1.0f, 4.0f);
 
     const float orig_c1_span = std::max(orig_splits[2] - orig_splits[1], 1.0f);
     const float active_c1_span = std::max(target[2] - target[1], 1.0f);
     const float c1_span_ratio = active_c1_span / orig_c1_span;
     const float c1_far_ratio = (orig_splits[2] > 1.0f) ? (target[2] / orig_splits[2]) : scale;
     const float c1_auto_bias_scale =
-        std::clamp(std::max(c1_span_ratio, c1_far_ratio), 1.0f, 4.0f);
+        std::clamp(std::max(c1_span_ratio, c1_far_ratio) / res_scale, 1.0f, 4.0f);
 
     float base_c0_bias = orig_bias[0];
     if (orig_bias[1] != 0.0f && (orig_bias[0] * orig_bias[1]) > 0.0f &&
@@ -162,6 +193,9 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     for (int i = 0; i < 5; ++i) {
       target[i] = orig_splits[i];
     }
+    for (int i = 0; i < 2; ++i) {
+      target_fade[i] = orig_fade[i];
+    }
     for (int i = 0; i < 4; ++i) {
       target_bias[i] = orig_bias[i];
     }
@@ -172,6 +206,10 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     rex::memory::store_and_swap<rex::f32>(base + shadow_mgr + kCascadeSplitsOffset + i * 4,
                                           target[i]);
     last_written[i] = target[i];
+  }
+  for (int i = 0; i < 2; ++i) {
+    rex::memory::store_and_swap<rex::f32>(base + shadow_mgr + kFadeOffset + i * 4, target_fade[i]);
+    last_written_fade[i] = target_fade[i];
   }
   for (int i = 0; i < 4; ++i) {
     rex::memory::store_and_swap<rex::f32>(base + shadow_mgr + kBiasOffset + i * 4, target_bias[i]);
@@ -366,4 +404,94 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
   std::memcpy(bridge->cpu_csm_rects, rects, sizeof(rects));
   bridge->cpu_csm_valid.store(1u, std::memory_order_release);
   bridge->cpu_csm_seq.fetch_add(1u, std::memory_order_release);
+}
+
+// Wave 1B: Main Scene Predicated Tiling Elimination (1280x720 single-tile when disable_2x_msaa=true).
+// sub_82640718(tiling_mgr, r4, r5) runs each frame before queueing BeginSceneTiling/EndSceneTiling
+// and before sub_82640798(tiling_mgr) queries *(entry + 48). When *(entry + 48) == 0, AC:FA uses
+// its built-in untiled 1x MSAA scene path (1280x720 = 1440 tiles <= 2048 EDRAM limit).
+REX_DETOUR(sub_82640718, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg2)) {
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  if (tiling_mgr != 0u && frame && frame->base) {
+    rex::u8* base = frame->base;
+    const rex::i32 idx = rex::memory::load_and_swap<rex::i32>(base + tiling_mgr + 0u);
+    const rex::i32 count = rex::memory::load_and_swap<rex::i32>(base + tiling_mgr + 6160u);
+    if (idx >= 0 && idx < count && idx < 16) {
+      // sub_82640E80 computes entry = (tiling_mgr + 16) + idx * 384.
+      const rex::u32 entry = tiling_mgr + 16u + static_cast<rex::u32>(idx) * 384u;
+      static rex::i32 orig_tiling_enabled[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
+                                                 -1, -1, -1, -1, -1, -1, -1, -1};
+      const rex::u32 cur_flag = rex::memory::load_and_swap<rex::u32>(base + entry + 48u);
+      if (orig_tiling_enabled[idx] < 0 || cur_flag != 0u) {
+        orig_tiling_enabled[idx] = static_cast<rex::i32>(cur_flag);
+      }
+      const bool want_untiled =
+          bridge && (bridge->xenos_disable_2x_msaa.load(std::memory_order_relaxed) != 0u) &&
+          (bridge->single_tile_enabled.load(std::memory_order_relaxed) != 0u);
+      if (want_untiled) {
+        if (cur_flag != 0u) {
+          rex::memory::store_and_swap<rex::u32>(base + entry + 48u, 0u);
+        }
+        bridge->single_tile_hook_active.store(1u, std::memory_order_relaxed);
+      } else {
+        if (orig_tiling_enabled[idx] > 0 && cur_flag == 0u) {
+          rex::memory::store_and_swap<rex::u32>(
+              base + entry + 48u, static_cast<rex::u32>(orig_tiling_enabled[idx]));
+        }
+        if (bridge) {
+          bridge->single_tile_hook_active.store(0u, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+  original(tiling_mgr, arg1, arg2);
+}
+
+// Telemetry-only detour on XDK D3DDevice::BeginTiling (sub_82750D08) to verify remaining tiled passes.
+REX_DETOUR(sub_82750D08, void, (PPCContext& ctx)) {
+  if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
+    bridge->perf_begin_tiling_calls.fetch_add(1u, std::memory_order_relaxed);
+    const rex::u32 num_rects = ctx.r5.u32;
+    const rex::u32 p_rects = ctx.r6.u32;
+    bridge->perf_begin_tiling_last_rects.store(num_rects, std::memory_order_relaxed);
+    rex::ppc::detail::DetourFrame* frame = ctx.detour_frame;
+    if (num_rects > 0u && p_rects != 0u && frame && frame->base) {
+      rex::u8* base = frame->base;
+      const rex::i32 x1 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 0u);
+      const rex::i32 y1 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 4u);
+      const rex::i32 x2 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 8u);
+      const rex::i32 y2 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 12u);
+      if (x2 > x1 && y2 > y1) {
+        bridge->perf_begin_tiling_last_w.store(static_cast<rex::u32>(x2 - x1),
+                                               std::memory_order_relaxed);
+        bridge->perf_begin_tiling_last_h.store(static_cast<rex::u32>(y2 - y1),
+                                               std::memory_order_relaxed);
+      }
+    }
+  }
+  original(ctx);
+}
+
+// Planar Water Reflection Resolution Upgrade:
+// sub_822020D0 (4-slot water reflection ring pool, fmt=57) and sub_821FA690 (HDR planar reflection,
+// fmt=93) both call sub_82710220(obj, 512, 288, fmt, msaa=2, edram_base=0). Upgrading guest size
+// 512x288 -> 640x360 makes the host reflection target exact half rendering resolution at every
+// scale (960x540 @ 1080p, 1280x720 @ 1440p, 1920x1080 @ 4K) while staying well inside the
+// 2048-tile EDRAM budget (360+360 = 720 tiles).
+REX_DETOUR(sub_82710220, void, (PPCContext& ctx)) {
+  if (ctx.r4.u32 == 512u && ctx.r5.u32 == 288u && (ctx.r6.u32 == 93u || ctx.r6.u32 == 57u)) {
+    rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+    const bool half_res =
+        !bridge || (bridge->planar_reflection_half_res.load(std::memory_order_relaxed) != 0u);
+    if (half_res) {
+      ctx.r4.u64 = 640u;
+      ctx.r5.u64 = 360u;
+    }
+    if (bridge) {
+      bridge->planar_reflection_active_w.store(ctx.r4.u32, std::memory_order_relaxed);
+      bridge->planar_reflection_active_h.store(ctx.r5.u32, std::memory_order_relaxed);
+    }
+  }
+  original(ctx);
 }

@@ -61,6 +61,7 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "22: G-Buffer True Albedo",
     "23: G-Buffer True Bumped Normal",
     "24: Synth Normal Class (Green=Native, Cyan=Synth)",
+    "25: Planar Water Reflection",
 };
 
 constexpr std::array<const char*, 4> kSmaaPresetNames = {
@@ -473,6 +474,8 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "grid_scale=" << bridge.grid_scale.load(std::memory_order_relaxed) << '\n';
   out << "matrix_transpose=" << bridge.matrix_transpose.load(std::memory_order_relaxed) << '\n';
   out << "split_pos=" << bridge.split_pos.load(std::memory_order_relaxed) << '\n';
+  out << "planar_reflection_half_res="
+      << bridge.planar_reflection_half_res.load(std::memory_order_relaxed) << '\n';
 
   out.flush();
   return out.good();
@@ -868,6 +871,8 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.matrix_transpose);
     } else if (key == "split_pos") {
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.split_pos);
+    } else if (key == "planar_reflection_half_res") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.planar_reflection_half_res);
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -1236,6 +1241,9 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                 std::memory_order_relaxed);
   bridge.split_pos.store(defaults.split_pos.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
+  bridge.planar_reflection_half_res.store(
+      defaults.planar_reflection_half_res.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -2739,6 +2747,101 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::Text(
               "Draws: %u | Resolves: %u | Sub: %u | Stalls: %u | RB: %u | OccQ: %u | Bar: %u",
               draws, resolves, subs, stalls, rbs, oqs, barriers);
+          {
+            const bool can_single_tile =
+                bridge->xenos_disable_2x_msaa.load(std::memory_order_relaxed) != 0u;
+            bool st_en = bridge->single_tile_enabled.load(std::memory_order_relaxed) != 0u;
+            if (!can_single_tile) {
+              ImGui::BeginDisabled();
+            }
+            if (ImGui::Checkbox("Single-Tile 1280x720 (Skip 2-Tile Predication)", &st_en)) {
+              bridge->single_tile_enabled.store(st_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (!can_single_tile) {
+              ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            const uint32_t bt_calls =
+                bridge->perf_begin_tiling_last_frame.load(std::memory_order_relaxed);
+            const uint32_t bt_rects =
+                bridge->perf_begin_tiling_last_rects.load(std::memory_order_relaxed);
+            const uint32_t bt_w = bridge->perf_begin_tiling_last_w.load(std::memory_order_relaxed);
+            const uint32_t bt_h = bridge->perf_begin_tiling_last_h.load(std::memory_order_relaxed);
+            ImGui::TextDisabled("BeginTiling/f: %u (%ux %ux%u)", bt_calls, bt_rects, bt_w, bt_h);
+          }
+          {
+            bool hb_en = bridge->host_resolve_bypass_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Host-to-Host Resolve Bypass (Wave 2)", &hb_en)) {
+              bridge->host_resolve_bypass_enabled.store(hb_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled(
+                "ResByp:%u (Copy:%u CS:%u) FB:%u | TexHit:%u Miss:%u",
+                bridge->perf_host_resolve_bypasses.load(std::memory_order_relaxed),
+                bridge->perf_host_resolve_copy_count.load(std::memory_order_relaxed),
+                bridge->perf_host_resolve_cs_count.load(std::memory_order_relaxed),
+                bridge->perf_host_resolve_fallbacks.load(std::memory_order_relaxed),
+                bridge->perf_host_tex_bypass_hits.load(std::memory_order_relaxed),
+                bridge->perf_host_tex_bypass_misses.load(std::memory_order_relaxed));
+          }
+          {
+            bool zp_en = bridge->zprepass_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Host Z-Prepass (Wave 3)", &zp_en)) {
+              bridge->zprepass_enabled.store(zp_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            bool sm_en = bridge->shadow_mask_enabled.load(std::memory_order_relaxed) != 0u;
+            if (!zp_en) {
+              ImGui::BeginDisabled();
+            }
+            if (ImGui::Checkbox("8x8 Shadow Mask", &sm_en)) {
+              bridge->shadow_mask_enabled.store(sm_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (!zp_en) {
+              ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled(
+                "ZPre:%u/%u Fl:%u | Mask:%s",
+                bridge->perf_zprepass_draws.load(std::memory_order_relaxed),
+                bridge->perf_zprepass_replayed.load(std::memory_order_relaxed),
+                bridge->perf_zprepass_flushes.load(std::memory_order_relaxed),
+                bridge->perf_shadow_mask_active.load(std::memory_order_relaxed) ? "ON" : "OFF");
+          }
+          {
+            bool fr_en = bridge->volfog_froxel_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("3D Froxel VolFog (Wave 4)", &fr_en)) {
+              bridge->volfog_froxel_enabled.store(fr_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            bool gi_cb = bridge->gi_checkerboard_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("120Hz Checkerboard GI", &gi_cb)) {
+              bridge->gi_checkerboard_enabled.store(gi_cb ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled(
+                "Froxel:%s",
+                bridge->perf_volfog_froxel_active.load(std::memory_order_relaxed) ? "ON" : "OFF");
+          }
+          {
+            bool pr_half =
+                bridge->planar_reflection_half_res.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Half-Res Planar Reflections (640x360 guest, game restart)",
+                                &pr_half)) {
+              bridge->planar_reflection_half_res.store(pr_half ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+            }
+            const uint32_t pr_w =
+                bridge->planar_reflection_active_w.load(std::memory_order_relaxed);
+            const uint32_t pr_h =
+                bridge->planar_reflection_active_h.load(std::memory_order_relaxed);
+            if (pr_w > 0u && pr_h > 0u) {
+              ImGui::SameLine();
+              const uint32_t host_pr_w = (iw > 0u) ? ((pr_w * iw) / 1280u) : pr_w;
+              const uint32_t host_pr_h = (ih > 0u) ? ((pr_h * ih) / 720u) : pr_h;
+              ImGui::TextDisabled("Active: %ux%u (%ux%u host)", pr_w, pr_h, host_pr_w, host_pr_h);
+            }
+          }
           const uint32_t rb_addr = bridge->perf_last_rb_addr.load(std::memory_order_relaxed);
           if (rb_addr != 0u) {
             ImGui::TextDisabled("Last RB: 0x%08X (%ux%u)", rb_addr,
