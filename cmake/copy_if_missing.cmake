@@ -2,7 +2,7 @@ if(NOT DEFINED SRC OR NOT DEFINED DST)
     message(FATAL_ERROR "copy_if_missing.cmake requires -DSRC=<src> and -DDST=<dst>")
 endif()
 
-if(NOT EXISTS "${DST}")
+if(EXISTS "${SRC}" AND NOT EXISTS "${DST}")
     get_filename_component(_dst_dir "${DST}" DIRECTORY)
     if(_dst_dir)
         file(MAKE_DIRECTORY "${_dst_dir}")

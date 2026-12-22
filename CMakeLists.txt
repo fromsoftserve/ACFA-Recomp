@@ -42,6 +42,18 @@ add_custom_command(TARGET acfa POST_BUILD
     "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/acfa.toml"
     "-DDST=$<TARGET_FILE_DIR:acfa>/acfa.toml"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/onnxruntime-dml/bin/onnxruntime.dll"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/onnxruntime.dll"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/onnxruntime-dml/bin/DirectML.dll"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/DirectML.dll"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/models/deepbump256.onnx"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/models/deepbump256.onnx"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
   COMMENT "Deploying runtime config files for acfa"
   VERBATIM
 )

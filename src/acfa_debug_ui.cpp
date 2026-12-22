@@ -60,6 +60,7 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "21: GI Split Wipe",
     "22: G-Buffer True Albedo",
     "23: G-Buffer True Bumped Normal",
+    "24: Synth Normal Class (Green=Native, Cyan=Synth)",
 };
 
 constexpr std::array<const char*, 4> kSmaaPresetNames = {
@@ -426,6 +427,40 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "ggx_diffuse_retro=" << bridge.ggx_diffuse_retro.load(std::memory_order_relaxed) << '\n';
   out << "ggx_diffuse_multi=" << bridge.ggx_diffuse_multi.load(std::memory_order_relaxed) << '\n';
 
+  out << "\n[synthetic_normals]\n";
+  out << "synth_normal_enabled=" << bridge.synth_normal_enabled.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_normal_strength=" << bridge.synth_normal_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_normal_macro_balance="
+      << bridge.synth_normal_macro_balance.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_chroma_guard="
+      << bridge.synth_normal_chroma_guard.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_spec_fusion="
+      << bridge.synth_normal_spec_fusion.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_deblock=" << bridge.synth_normal_deblock.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_normal_toksvig_strength="
+      << bridge.synth_normal_toksvig_strength.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_grazing_fade="
+      << bridge.synth_normal_grazing_fade.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_flip_y=" << bridge.synth_normal_flip_y.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_normal_max_gens_per_frame="
+      << bridge.synth_normal_max_gens_per_frame.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_enabled="
+      << bridge.synth_normal_neural_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_overlap="
+      << bridge.synth_normal_neural_overlap.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_detail_blend="
+      << bridge.synth_normal_neural_detail_blend.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_strength_scale="
+      << bridge.synth_normal_neural_strength_scale.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_pacing="
+      << bridge.synth_normal_neural_pacing.load(std::memory_order_relaxed) << '\n';
+  out << "synth_normal_neural_opengl_y="
+      << bridge.synth_normal_neural_opengl_y.load(std::memory_order_relaxed) << '\n';
+
   out << "\n[debug]\n";
   out << "depth_reversed_mode=" << bridge.depth_reversed_mode.load(std::memory_order_relaxed)
       << '\n';
@@ -778,6 +813,40 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     } else if (key == "ggx_diffuse_multi") {
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.ggx_diffuse_multi);
     }
+    // [synthetic_normals]
+    else if (key == "synth_normal_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_enabled);
+    } else if (key == "synth_normal_strength") {
+      ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.synth_normal_strength);
+    } else if (key == "synth_normal_macro_balance") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_normal_macro_balance);
+    } else if (key == "synth_normal_chroma_guard") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_normal_chroma_guard);
+    } else if (key == "synth_normal_spec_fusion") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_normal_spec_fusion);
+    } else if (key == "synth_normal_deblock") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_normal_deblock);
+    } else if (key == "synth_normal_toksvig_strength") {
+      ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.synth_normal_toksvig_strength);
+    } else if (key == "synth_normal_grazing_fade") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.synth_normal_grazing_fade);
+    } else if (key == "synth_normal_flip_y") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_flip_y);
+    } else if (key == "synth_normal_max_gens_per_frame") {
+      ParseAndStoreUint(val, 1u, 32u, bridge.synth_normal_max_gens_per_frame);
+    } else if (key == "synth_normal_neural_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_neural_enabled);
+    } else if (key == "synth_normal_neural_overlap") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.synth_normal_neural_overlap);
+    } else if (key == "synth_normal_neural_detail_blend") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_normal_neural_detail_blend);
+    } else if (key == "synth_normal_neural_strength_scale") {
+      ParseAndStoreFloat(val, 0.25f, 3.0f, bridge.synth_normal_neural_strength_scale);
+    } else if (key == "synth_normal_neural_pacing") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.synth_normal_neural_pacing);
+    } else if (key == "synth_normal_neural_opengl_y") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_neural_opengl_y);
+    }
     // [debug]
     else if (key == "depth_reversed_mode") {
       ParseAndStoreUint(val, 0u, 2u, bridge.depth_reversed_mode);
@@ -1102,6 +1171,50 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                  std::memory_order_relaxed);
   bridge.ggx_diffuse_multi.store(defaults.ggx_diffuse_multi.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
+  // [synthetic_normals]
+  bridge.synth_normal_enabled.store(defaults.synth_normal_enabled.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.synth_normal_strength.store(defaults.synth_normal_strength.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.synth_normal_macro_balance.store(
+      defaults.synth_normal_macro_balance.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_chroma_guard.store(
+      defaults.synth_normal_chroma_guard.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_spec_fusion.store(
+      defaults.synth_normal_spec_fusion.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_normal_deblock.store(defaults.synth_normal_deblock.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.synth_normal_toksvig_strength.store(
+      defaults.synth_normal_toksvig_strength.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_grazing_fade.store(
+      defaults.synth_normal_grazing_fade.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_flip_y.store(defaults.synth_normal_flip_y.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.synth_normal_max_gens_per_frame.store(
+      defaults.synth_normal_max_gens_per_frame.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_enabled.store(
+      defaults.synth_normal_neural_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_overlap.store(
+      defaults.synth_normal_neural_overlap.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_detail_blend.store(
+      defaults.synth_normal_neural_detail_blend.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_strength_scale.store(
+      defaults.synth_normal_neural_strength_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_pacing.store(
+      defaults.synth_normal_neural_pacing.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_normal_neural_opengl_y.store(
+      defaults.synth_normal_neural_opengl_y.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
   // [debug]
   bridge.depth_reversed_mode.store(defaults.depth_reversed_mode.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
@@ -1779,6 +1892,174 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                                 defs.ggx_diffuse_retro.load(std::memory_order_relaxed), 0.0f, 1.0f);
           SliderFloatWithRevert("Diffuse Multi-Scatter", bridge->ggx_diffuse_multi,
                                 defs.ggx_diffuse_multi.load(std::memory_order_relaxed), 0.0f, 1.0f);
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Synthetic Normal Maps (Auto-BC5 + Toksvig)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("synth_normal_section");
+          bool synth_enabled = bridge->synth_normal_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Synthetic Normal Maps", &synth_enabled)) {
+            bridge->synth_normal_enabled.store(synth_enabled ? 1u : 0u, std::memory_order_relaxed);
+          }
+
+          SliderFloatWithRevert("Normal Strength", bridge->synth_normal_strength,
+                                defs.synth_normal_strength.load(std::memory_order_relaxed), 0.0f,
+                                4.0f);
+          ImGui::TextDisabled("Macro/Chroma/Spec/Deblock auto-regen cache (~0.35s).");
+          SliderFloatWithRevert("Macro / Micro Balance", bridge->synth_normal_macro_balance,
+                                defs.synth_normal_macro_balance.load(std::memory_order_relaxed),
+                                0.0f, 1.0f);
+          SliderFloatWithRevert("Chromaticity Guard", bridge->synth_normal_chroma_guard,
+                                defs.synth_normal_chroma_guard.load(std::memory_order_relaxed),
+                                0.0f, 1.0f);
+          SliderFloatWithRevert("Specular (tf1) Fusion", bridge->synth_normal_spec_fusion,
+                                defs.synth_normal_spec_fusion.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("DXT1 Deblock", bridge->synth_normal_deblock,
+                                defs.synth_normal_deblock.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("Toksvig Roughness Coupling", bridge->synth_normal_toksvig_strength,
+                                defs.synth_normal_toksvig_strength.load(std::memory_order_relaxed),
+                                0.0f, 3.0f);
+          SliderFloatWithRevert("Grazing Fade", bridge->synth_normal_grazing_fade,
+                                defs.synth_normal_grazing_fade.load(std::memory_order_relaxed),
+                                0.0f, 2.0f);
+          SliderIntWithRevert("Max GPU Gens / Frame", bridge->synth_normal_max_gens_per_frame,
+                              defs.synth_normal_max_gens_per_frame.load(std::memory_order_relaxed),
+                              1, 32);
+
+          bool synth_flip_y = bridge->synth_normal_flip_y.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Flip Normal Y", &synth_flip_y)) {
+            bridge->synth_normal_flip_y.store(synth_flip_y ? 1u : 0u, std::memory_order_relaxed);
+          }
+
+          if (ImGui::SmallButton("Class View")) {
+            bridge->debug_view.store(24u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("G-Buf Normals")) {
+            bridge->debug_view.store(23u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Off")) {
+            bridge->debug_view.store(0u, std::memory_order_relaxed);
+          }
+
+          if (ImGui::Button("Dump Visible Unbumped Hashes")) {
+            bridge->request_synth_normal_dump.store(1u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          const uint32_t dump_count =
+              bridge->synth_normal_dump_completed_count.load(std::memory_order_relaxed);
+          const uint32_t last_dump_count =
+              bridge->synth_normal_last_dump_count.load(std::memory_order_relaxed);
+          ImGui::TextDisabled("Dumps: %u (Last: %u) -> out/acfa_unbumped_hashes.txt", dump_count,
+                              last_dump_count);
+
+          if (ImGui::Button("Reload Overrides")) {
+            bridge->request_synth_normal_reload_overrides.store(1u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Clear Normal Cache")) {
+            bridge->request_synth_normal_clear_cache.store(1u, std::memory_order_relaxed);
+          }
+
+          const uint32_t cache_entries =
+              bridge->synth_normal_cache_entries.load(std::memory_order_relaxed);
+          const double disk_mb =
+              static_cast<double>(bridge->synth_normal_disk_bytes.load(std::memory_order_relaxed)) /
+              (1024.0 * 1024.0);
+          const uint32_t cache_hits =
+              bridge->synth_normal_cache_hits.load(std::memory_order_relaxed);
+          const uint32_t cache_misses =
+              bridge->synth_normal_cache_misses.load(std::memory_order_relaxed);
+          const uint32_t gpu_gen =
+              bridge->synth_normal_gpu_generated.load(std::memory_order_relaxed);
+          const uint32_t overrides_loaded =
+              bridge->synth_normal_overrides_loaded.load(std::memory_order_relaxed);
+          const uint32_t visible_count =
+              bridge->synth_normal_visible_count.load(std::memory_order_relaxed);
+          const double vram_mb =
+              static_cast<double>(bridge->synth_normal_vram_bytes.load(std::memory_order_relaxed)) /
+              (1024.0 * 1024.0);
+          ImGui::TextDisabled(
+              "Cache: %u entries (%.1f MB) | Hits/Misses: %u/%u | GPU Gen: %u | Overrides: %u | "
+              "Visible: %u | VRAM: %.1f MB",
+              cache_entries, disk_mb, cache_hits, cache_misses, gpu_gen, overrides_loaded,
+              visible_count, vram_mb);
+
+          ImGui::Separator();
+          ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f),
+                             "Phase 2: Async Neural Refiner (DirectML / ONNX)");
+          bool neural_en =
+              bridge->synth_normal_neural_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Async Neural Upgrade (Tier 2)", &neural_en)) {
+            bridge->synth_normal_neural_enabled.store(neural_en ? 1u : 0u,
+                                                      std::memory_order_relaxed);
+          }
+          const uint32_t neural_status =
+              bridge->synth_normal_neural_status.load(std::memory_order_relaxed);
+          static constexpr const char* kNeuralStatusLabels[] = {
+              "Idle / Off", "DirectML GPU Ready", "CPU Fallback Ready",
+              "Missing onnxruntime.dll", "Missing .onnx Model", "Init Error",
+          };
+          const char* st_label =
+              (neural_status < 6u) ? kNeuralStatusLabels[neural_status] : "Unknown";
+          const ImVec4 st_color =
+              (neural_status == 1u)
+                  ? ImVec4(0.35f, 1.0f, 0.45f, 1.0f)
+                  : ((neural_status == 2u) ? ImVec4(1.0f, 0.85f, 0.30f, 1.0f)
+                                           : ImVec4(0.75f, 0.75f, 0.75f, 1.0f));
+          ImGui::SameLine();
+          ImGui::TextColored(st_color, "[%s]", st_label);
+
+          static constexpr const char* kOverlapModes[] = {"Small (32px)", "Medium (64px)",
+                                                          "Large (128px)"};
+          int overlap = static_cast<int>(
+              bridge->synth_normal_neural_overlap.load(std::memory_order_relaxed));
+          if (overlap < 0 || overlap > 2) overlap = 1;
+          if (ImGui::Combo("Tile Overlap", &overlap, kOverlapModes, 3)) {
+            bridge->synth_normal_neural_overlap.store(static_cast<uint32_t>(overlap),
+                                                      std::memory_order_relaxed);
+          }
+          static constexpr const char* kPacingModes[] = {"Background (12ms)", "Balanced (4ms)",
+                                                         "Fast (0ms)"};
+          int pacing = static_cast<int>(
+              bridge->synth_normal_neural_pacing.load(std::memory_order_relaxed));
+          if (pacing < 0 || pacing > 2) pacing = 1;
+          if (ImGui::Combo("GPU Pacing", &pacing, kPacingModes, 3)) {
+            bridge->synth_normal_neural_pacing.store(static_cast<uint32_t>(pacing),
+                                                     std::memory_order_relaxed);
+          }
+          SliderFloatWithRevert("Neural XY Gain", bridge->synth_normal_neural_strength_scale,
+                                defs.synth_normal_neural_strength_scale.load(
+                                    std::memory_order_relaxed),
+                                0.25f, 3.0f);
+          SliderFloatWithRevert("Hybrid Micro-Detail", bridge->synth_normal_neural_detail_blend,
+                                defs.synth_normal_neural_detail_blend.load(
+                                    std::memory_order_relaxed),
+                                0.0f, 1.0f);
+          bool opengl_y =
+              bridge->synth_normal_neural_opengl_y.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Flip OpenGL +Y -> DirectX +V", &opengl_y)) {
+            bridge->synth_normal_neural_opengl_y.store(opengl_y ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Re-Refine Neural Cache")) {
+            bridge->request_synth_normal_neural_rerefine.store(1u, std::memory_order_relaxed);
+          }
+          const uint32_t n_queued =
+              bridge->synth_normal_neural_queued.load(std::memory_order_relaxed);
+          const uint32_t n_done =
+              bridge->synth_normal_neural_completed.load(std::memory_order_relaxed);
+          const uint32_t n_cached =
+              bridge->synth_normal_neural_cached.load(std::memory_order_relaxed);
+          const float n_last_ms =
+              bridge->synth_normal_neural_last_ms.load(std::memory_order_relaxed);
+          ImGui::TextDisabled("Neural: %u upgraded | %u queued | Tier2 Disk: %u | Last: %.1f ms",
+                              n_done, n_queued, n_cached, n_last_ms);
           ImGui::PopID();
         }
 

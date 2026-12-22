@@ -25,6 +25,9 @@ compile_commands.json
 # User graphics tuning
 config/acfa_f6_settings.ini
 
+# Optional local neural normal models (e.g. DeepBump ONNX)
+config/models/
+
 # Local agent rules, release staging, official artwork, and archives
 .agents/
 AGENTS.md
