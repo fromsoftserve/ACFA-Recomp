@@ -673,10 +673,72 @@ AaMode SsaaModeIntToAaMode(int value) {
 
 EffectiveResolution ComputeEffectiveResolution(ResolutionScale base_res,
                                                AaMode aa_mode,
-                                               AaMode auto_resolved_step) {
+                                               AaMode auto_resolved_step,
+                                               UpscalerBackend upscaler_backend,
+                                               UpscalerMode upscaler_mode) {
   EffectiveResolution out;
   EncodeResolutionScale(base_res, out.x_num, out.x_denom, out.y_num, out.y_denom,
                         out.present_aspect, out.ui_resolution);
+  out.target_width = static_cast<int>(
+      std::lround(1280.0 * static_cast<double>(out.x_num) / static_cast<double>(out.x_denom)));
+  out.target_height = static_cast<int>(
+      std::lround(720.0 * static_cast<double>(out.y_num) / static_cast<double>(out.y_denom)));
+
+  if (upscaler_backend != UpscalerBackend::kOff) {
+    // ReXGlue requires rational scales >= 1/1 (1280x720 minimum internal resolution)
+    // with denominators in {1, 2, 4}. Native Res (DLAA / RUBICON-AA) renders 1:1.
+    if (upscaler_mode != UpscalerMode::kNativeRes) {
+      switch (base_res) {
+        case ResolutionScale::k2160p_3x:
+          if (upscaler_mode == UpscalerMode::kPerformance) {
+            out.x_num = 3;
+            out.x_denom = 2;  // 1920x1080 (50.0%)
+          } else if (upscaler_mode == UpscalerMode::kBalanced) {
+            out.x_num = 7;
+            out.x_denom = 4;  // 2240x1260 (58.3%)
+          } else {
+            out.x_num = 2;
+            out.x_denom = 1;  // 2560x1440 (66.7%)
+          }
+          out.y_num = out.x_num;
+          out.y_denom = out.x_denom;
+          break;
+        case ResolutionScale::k1440p_2x:
+          if (upscaler_mode == UpscalerMode::kPerformance) {
+            out.x_num = 1;
+            out.x_denom = 1;  // 1280x720 (50.0%)
+          } else if (upscaler_mode == UpscalerMode::kBalanced) {
+            out.x_num = 5;
+            out.x_denom = 4;  // 1600x900 (62.5%)
+          } else {
+            out.x_num = 3;
+            out.x_denom = 2;  // 1920x1080 (75.0%)
+          }
+          out.y_num = out.x_num;
+          out.y_denom = out.x_denom;
+          break;
+        case ResolutionScale::k1080p_1_5x:
+        case ResolutionScale::k900p_1_25x:
+          // Clamped to ReXGlue 1x (1280x720) floor.
+          out.x_num = 1;
+          out.x_denom = 1;
+          out.y_num = 1;
+          out.y_denom = 1;
+          out.clamped = true;
+          break;
+        case ResolutionScale::k720p_1x:
+        case ResolutionScale::k800p_SteamDeck:
+          // Already at 1x floor -> runs at Native Res (1:1).
+          out.clamped = true;
+          break;
+      }
+    }
+    out.width = static_cast<int>(
+        std::lround(1280.0 * static_cast<double>(out.x_num) / static_cast<double>(out.x_denom)));
+    out.height = static_cast<int>(
+        std::lround(720.0 * static_cast<double>(out.y_num) / static_cast<double>(out.y_denom)));
+    return out;
+  }
 
   if (IsSsaaMode(aa_mode)) {
     AaMode step = (aa_mode == AaMode::kSsaaAuto) ? auto_resolved_step : aa_mode;
@@ -725,6 +787,8 @@ EffectiveResolution ComputeEffectiveResolution(ResolutionScale base_res,
       std::lround(1280.0 * static_cast<double>(out.x_num) / static_cast<double>(out.x_denom)));
   out.height = static_cast<int>(
       std::lround(720.0 * static_cast<double>(out.y_num) / static_cast<double>(out.y_denom)));
+  out.target_width = out.width;
+  out.target_height = out.height;
   return out;
 }
 
@@ -912,23 +976,92 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
     }
   }
 
-  // AA precedence: INI ssaa_mode (1..4) -> SSAA; else smaa_enabled=1 -> kSmaa;
-  // else TOML swap_post_effect "fxaa"|"fxaa_extreme" -> kFxaa; else kMsaaOriginal.
+  // Upscaling & Low Latency ([upscaling], [low_latency], legacy [reflex] / [rubicon_aa])
+  bool has_upscaler_backend_key = false;
+  if (const auto it = ini.find("upscaler_backend"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      const int clamped = std::clamp(*v, 0, 4);
+      settings.upscaler_backend = static_cast<UpscalerBackend>(clamped);
+      has_upscaler_backend_key = true;
+    }
+  }
+  if (!has_upscaler_backend_key) {
+    if (const auto it = ini.find("rubicon_aa_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second); b && *b) {
+        settings.upscaler_backend = UpscalerBackend::kRubiconSr;
+      }
+    }
+  }
+  if (const auto it = ini.find("upscaler_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.upscaler_mode = static_cast<UpscalerMode>(std::clamp(*v, 0, 3));
+    }
+  }
+  int upscaler_base_res = -1;
+  if (const auto it = ini.find("upscaler_base_res"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      if (*v >= 0 && *v <= 5) {
+        upscaler_base_res = *v;
+      }
+    }
+  }
+  bool has_low_latency_mode_key = false;
+  if (const auto it = ini.find("low_latency_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.low_latency_mode = static_cast<LowLatencyMode>(std::clamp(*v, 0, 4));
+      has_low_latency_mode_key = true;
+    }
+  }
+  if (!has_low_latency_mode_key) {
+    if (const auto it = ini.find("reflex_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        settings.low_latency_mode = static_cast<LowLatencyMode>(std::clamp(*v, 0, 2));
+      }
+    }
+  }
+
+  // AA precedence: when upscaler is active and runtime AA flags are suppressed, restore the
+  // user's saved launcher_aa_mode so disabling upscaling later preserves their AA choice.
   bool smaa_enabled = false;
   if (const auto it = ini.find("smaa_enabled"); it != ini.end()) {
     if (const auto b = ParseBool(it->second)) {
       smaa_enabled = *b;
     }
   }
+  int saved_launcher_aa = -1;
+  if (const auto it = ini.find("launcher_aa_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      if (*v >= 0 && *v <= static_cast<int>(AaMode::kSsaaAuto)) {
+        saved_launcher_aa = *v;
+      }
+    }
+  }
+  int saved_upscaler_target_w = 0;
+  if (const auto it = ini.find("upscaler_target_w"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      saved_upscaler_target_w = *v;
+    }
+  }
+  const bool f6_disabled_upscaler_with_stale_toml =
+      (settings.upscaler_backend == UpscalerBackend::kOff && saved_upscaler_target_w > 0);
+  if ((settings.upscaler_backend != UpscalerBackend::kOff ||
+       f6_disabled_upscaler_with_stale_toml) &&
+      upscaler_base_res >= 0) {
+    settings.resolution_scale = static_cast<ResolutionScale>(upscaler_base_res);
+  }
   if (ssaa_mode >= 1 && ssaa_mode <= 4) {
     settings.aa_mode = SsaaModeIntToAaMode(ssaa_mode);
-    if (ssaa_base_res >= 0) {
+    if (settings.upscaler_backend == UpscalerBackend::kOff && ssaa_base_res >= 0) {
       settings.resolution_scale = static_cast<ResolutionScale>(ssaa_base_res);
     }
   } else if (smaa_enabled) {
     settings.aa_mode = AaMode::kSmaa;
   } else if (swap_post_effect == "fxaa" || swap_post_effect == "fxaa_extreme") {
     settings.aa_mode = AaMode::kFxaa;
+  } else if ((settings.upscaler_backend != UpscalerBackend::kOff ||
+              f6_disabled_upscaler_with_stale_toml) &&
+             saved_launcher_aa >= 0) {
+    settings.aa_mode = static_cast<AaMode>(saved_launcher_aa);
   } else {
     settings.aa_mode = AaMode::kMsaaOriginal;
   }
@@ -943,8 +1076,10 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   bool toml_exists = false;
   auto toml_lines = ReadFileLines(acfa_toml_path, &toml_exists);
 
+  const bool upscaler_active = (settings.upscaler_backend != UpscalerBackend::kOff);
   const EffectiveResolution eff = ComputeEffectiveResolution(
-      settings.resolution_scale, settings.aa_mode, settings.ssaa_auto_resolved_step);
+      settings.resolution_scale, settings.aa_mode, settings.ssaa_auto_resolved_step,
+      settings.upscaler_backend, settings.upscaler_mode);
   const int res_x_num = eff.x_num;
   const int res_x_denom = eff.x_denom;
   const int res_y_num = eff.y_num;
@@ -974,14 +1109,16 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
           {"anisotropic_override", std::to_string(aniso_int)},
       },
   });
+  // Temporal upscalers (DLSS / RUBICON-SR) replace standard AA: disable MSAA & swap FXAA.
+  const bool disable_msaa = upscaler_active || (settings.aa_mode != AaMode::kMsaaOriginal);
+  const std::string swap_post_effect_str =
+      upscaler_active ? "none" : AaModeToSwapPostEffect(settings.aa_mode);
   toml_updates.push_back({
       "gpu.xenos",
       {
           {"native_2x_msaa", "true"},
-          {"disable_2x_msaa",
-           settings.aa_mode == AaMode::kMsaaOriginal ? "false" : "true"},
-          {"swap_post_effect",
-           "\"" + AaModeToSwapPostEffect(settings.aa_mode) + "\""},
+          {"disable_2x_msaa", disable_msaa ? "true" : "false"},
+          {"swap_post_effect", "\"" + swap_post_effect_str + "\""},
           {"present_aspect", "\"" + EscapeTomlString(present_aspect) + "\""},
       },
   });
@@ -1016,10 +1153,10 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   const int shadow_pcf_sync = is_2x_shadow ? 1 : 0;
 
   std::vector<std::pair<std::string, std::string>> ssaa_entries = {
-      {"ssaa_mode", std::to_string(AaModeToSsaaModeInt(settings.aa_mode))},
+      {"ssaa_mode", upscaler_active ? "0" : std::to_string(AaModeToSsaaModeInt(settings.aa_mode))},
       {"ssaa_base_res", std::to_string(static_cast<int>(settings.resolution_scale))},
   };
-  if (IsSsaaMode(settings.aa_mode)) {
+  if (!upscaler_active && IsSsaaMode(settings.aa_mode)) {
     ssaa_entries.emplace_back("ssaa_filter", "1");
   }
 
@@ -1032,6 +1169,16 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   }
   const int shadow_filter_mode =
       settings.nvidia_pcss ? 2 : (existing_filter_mode == 0 ? 0 : 1);
+
+  const int upscaler_target_w = upscaler_active ? eff.target_width : 0;
+  const int upscaler_target_h = upscaler_active ? eff.target_height : 0;
+  const int rubicon_enabled =
+      (settings.upscaler_backend == UpscalerBackend::kRubiconSr) ? 1 : 0;
+  const int rubicon_sr_mode =
+      (settings.upscaler_backend == UpscalerBackend::kRubiconSr &&
+       settings.upscaler_mode == UpscalerMode::kNativeRes)
+          ? 1
+          : 0;
 
   std::vector<SectionUpdate> ini_updates = {
       {"gtao",
@@ -1050,7 +1197,28 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        {{"disable_dof", settings.depth_of_field ? "0" : "1"}}},
       {"ssaa", std::move(ssaa_entries)},
       {"smaa",
-       {{"smaa_enabled", settings.aa_mode == AaMode::kSmaa ? "1" : "0"}}},
+       {{"smaa_enabled",
+         (!upscaler_active && settings.aa_mode == AaMode::kSmaa) ? "1" : "0"}}},
+      {"rubicon_aa",
+       {{"rubicon_aa_enabled", std::to_string(rubicon_enabled)}}},
+      {"rubicon_sr",
+       {{"rubicon_sr_mode", std::to_string(rubicon_sr_mode)}}},
+      {"upscaling",
+       {
+           {"upscaler_backend", std::to_string(static_cast<int>(settings.upscaler_backend))},
+           {"upscaler_mode", std::to_string(static_cast<int>(settings.upscaler_mode))},
+           {"upscaler_base_res", std::to_string(static_cast<int>(settings.resolution_scale))},
+           {"upscaler_target_w", std::to_string(upscaler_target_w)},
+           {"upscaler_target_h", std::to_string(upscaler_target_h)},
+           {"launcher_aa_mode", std::to_string(static_cast<int>(settings.aa_mode))},
+       }},
+      {"low_latency",
+       {{"low_latency_mode", std::to_string(static_cast<int>(settings.low_latency_mode))}}},
+      {"reflex",
+       {{"reflex_mode",
+         std::to_string(static_cast<int>(settings.low_latency_mode) <= 2
+                            ? static_cast<int>(settings.low_latency_mode)
+                            : 0)}}},
       {"ggx",
        {{"ggx_enabled",
          settings.shading_model == ShadingModel::kGgx ? "1" : "0"}}},

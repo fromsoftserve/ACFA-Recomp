@@ -1,0 +1,11 @@
+if(NOT DEFINED SRC OR NOT DEFINED DST)
+    message(FATAL_ERROR "copy_if_different_if_exists.cmake requires -DSRC=<src> and -DDST=<dst>")
+endif()
+
+if(EXISTS "${SRC}")
+    get_filename_component(_dst_dir "${DST}" DIRECTORY)
+    if(_dst_dir)
+        file(MAKE_DIRECTORY "${_dst_dir}")
+    endif()
+    file(COPY_FILE "${SRC}" "${DST}" ONLY_IF_DIFFERENT)
+endif()

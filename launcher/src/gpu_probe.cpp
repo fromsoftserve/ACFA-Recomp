@@ -49,6 +49,7 @@ GpuAdapterInfo ProbePrimaryGpu() {
         if (!best.valid || vram_mb > best.dedicated_vram_mb) {
           best.name = WideToUtf8(desc.Description);
           best.dedicated_vram_mb = vram_mb;
+          best.vendor_id = static_cast<uint32_t>(desc.VendorId);
           best.valid = true;
         }
       }

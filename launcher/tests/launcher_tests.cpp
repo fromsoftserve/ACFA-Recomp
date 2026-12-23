@@ -178,7 +178,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
         << "shadow_override_enabled=1\n"
         << "shadow_cascade_scale=1.750000\n\n"
         << "[rubicon_aa]\n"
-        << "rubicon_aa_enabled=1\n\n"
+        << "rubicon_aa_stability=0.880000\n\n"
         << "[smaa]\n"
         << "smaa_preset=3\n"
         << "smaa_enabled=0\n";
@@ -251,8 +251,8 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
          "INI image_exposure lost");
   Expect(ini1.find("contact_shadow_enabled=1") != std::string::npos,
          "INI untouched contact_shadow_enabled=1 was modified");
-  Expect(ini1.find("rubicon_aa_enabled=1") != std::string::npos,
-         "INI untouched rubicon_aa_enabled=1 was modified");
+  Expect(ini1.find("rubicon_aa_stability=0.880000") != std::string::npos,
+         "INI untouched rubicon_aa_stability=0.880000 was modified");
   Expect(ini1.find("smaa_preset=3") != std::string::npos,
          "INI smaa_preset lost");
   Expect(ini1.find("gtao_enabled=1") != std::string::npos, "s1 gtao_enabled=1");
@@ -334,7 +334,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(ini3.find("gtao_radius=2.500000") != std::string::npos, "s3 gtao_radius preserved");
   Expect(ini3.find("image_exposure=1.150000") != std::string::npos, "s3 image_exposure preserved");
   Expect(ini3.find("contact_shadow_enabled=1") != std::string::npos, "s3 contact_shadow_enabled preserved");
-  Expect(ini3.find("rubicon_aa_enabled=1") != std::string::npos, "s3 rubicon_aa_enabled preserved");
+  Expect(ini3.find("rubicon_aa_stability=0.880000") != std::string::npos, "s3 rubicon_aa_stability preserved");
   Expect(ini3.find("smaa_preset=3") != std::string::npos, "s3 smaa_preset preserved");
 
   // Case 4: Rational presets + Steam Deck 16:10 + clean reset when switching back to 16:9
@@ -493,6 +493,496 @@ void TestSsaaEffectiveResolutionAndRoundTrip(const std::filesystem::path& temp_d
   test_ssaa_rt(AaMode::kSsaa150x, AaMode::kSsaa150x, ResolutionScale::k1440p_2x, "3", "1");
   test_ssaa_rt(AaMode::kSsaa200x, AaMode::kSsaa150x, ResolutionScale::k1440p_2x, "4", "1");
   test_ssaa_rt(AaMode::kSsaaAuto, AaMode::kSsaa150x, ResolutionScale::k1080p_1_5x, "9", "4");
+}
+
+void TestUpscalingDlssAndReflexRoundTrip(const std::filesystem::path& temp_dir) {
+  using acfa_launcher::AaMode;
+  using acfa_launcher::ComputeEffectiveResolution;
+  using acfa_launcher::LowLatencyMode;
+  using acfa_launcher::ResolutionScale;
+  using acfa_launcher::UpscalerBackend;
+  using acfa_launcher::UpscalerMode;
+
+  // 1. 4K (2160p) DLSS scaling table
+  {
+    const auto perf = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kPerformance);
+    Expect(perf.x_num == 3 && perf.x_denom == 2 && perf.width == 1920 && perf.height == 1080 &&
+               perf.target_width == 3840 && perf.target_height == 2160 && !perf.clamped,
+           "4K DLSS Performance -> 3/2 (1920x1080 -> 3840x2160)");
+
+    const auto bal = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kMsaaOriginal,
+                                                AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                UpscalerMode::kBalanced);
+    Expect(bal.x_num == 7 && bal.x_denom == 4 && bal.width == 2240 && bal.height == 1260 &&
+               bal.target_width == 3840 && bal.target_height == 2160 && !bal.clamped,
+           "4K DLSS Balanced -> 7/4 (2240x1260 -> 3840x2160)");
+
+    const auto qual = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kQuality);
+    Expect(qual.x_num == 2 && qual.x_denom == 1 && qual.width == 2560 && qual.height == 1440 &&
+               qual.target_width == 3840 && qual.target_height == 2160 && !qual.clamped,
+           "4K DLSS Quality -> 2/1 (2560x1440 -> 3840x2160)");
+
+    const auto dlaa = ComputeEffectiveResolution(ResolutionScale::k2160p_3x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kNativeRes);
+    Expect(dlaa.x_num == 3 && dlaa.x_denom == 1 && dlaa.width == 3840 && dlaa.height == 2160 &&
+               dlaa.target_width == 3840 && dlaa.target_height == 2160 && !dlaa.clamped,
+           "4K DLSS Native Res (DLAA) -> 3/1 (3840x2160 -> 3840x2160)");
+  }
+
+  // 2. 1440p DLSS scaling table
+  {
+    const auto perf = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kPerformance);
+    Expect(perf.x_num == 1 && perf.x_denom == 1 && perf.width == 1280 && perf.height == 720 &&
+               perf.target_width == 2560 && perf.target_height == 1440,
+           "1440p DLSS Performance -> 1/1 (1280x720 -> 2560x1440)");
+
+    const auto bal = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kMsaaOriginal,
+                                                AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                UpscalerMode::kBalanced);
+    Expect(bal.x_num == 5 && bal.x_denom == 4 && bal.width == 1600 && bal.height == 900 &&
+               bal.target_width == 2560 && bal.target_height == 1440,
+           "1440p DLSS Balanced -> 5/4 (1600x900 -> 2560x1440)");
+
+    const auto qual = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kQuality);
+    Expect(qual.x_num == 3 && qual.x_denom == 2 && qual.width == 1920 && qual.height == 1080 &&
+               qual.target_width == 2560 && qual.target_height == 1440,
+           "1440p DLSS Quality -> 3/2 (1920x1080 -> 2560x1440)");
+
+    const auto dlaa = ComputeEffectiveResolution(ResolutionScale::k1440p_2x, AaMode::kMsaaOriginal,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kNativeRes);
+    Expect(dlaa.x_num == 2 && dlaa.x_denom == 1 && dlaa.width == 2560 && dlaa.height == 1440 &&
+               dlaa.target_width == 2560 && dlaa.target_height == 1440,
+           "1440p DLSS Native Res (DLAA) -> 2/1 (2560x1440)");
+  }
+
+  // 3. 1080p clamped floor (1x = 1280x720 -> 1920x1080) & Native Res (1920x1080)
+  {
+    const auto qual = ComputeEffectiveResolution(ResolutionScale::k1080p_1_5x, AaMode::kSmaa,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kQuality);
+    Expect(qual.x_num == 1 && qual.x_denom == 1 && qual.width == 1280 && qual.height == 720 &&
+               qual.target_width == 1920 && qual.target_height == 1080 && qual.clamped,
+           "1080p DLSS Quality clamps to 1/1 (1280x720 -> 1920x1080)");
+
+    const auto dlaa = ComputeEffectiveResolution(ResolutionScale::k1080p_1_5x, AaMode::kSmaa,
+                                                 AaMode::kSsaa150x, UpscalerBackend::kDlss,
+                                                 UpscalerMode::kNativeRes);
+    Expect(dlaa.x_num == 3 && dlaa.x_denom == 2 && dlaa.width == 1920 && dlaa.height == 1080 &&
+               dlaa.target_width == 1920 && dlaa.target_height == 1080 && !dlaa.clamped,
+           "1080p DLSS Native Res (DLAA) -> 3/2 (1920x1080)");
+  }
+
+  // 4. SaveSettings -> LoadSettings round-trip for DLSS + Reflex Boost + AA override
+  const auto acfa_toml = temp_dir / "dlss_acfa.toml";
+  const auto f6_ini = temp_dir / "dlss_f6.ini";
+  {
+    acfa_launcher::LauncherSettings s;
+    s.resolution_scale = ResolutionScale::k2160p_3x;
+    s.upscaler_backend = UpscalerBackend::kDlss;
+    s.upscaler_mode = UpscalerMode::kQuality;
+    s.aa_mode = AaMode::kMsaaOriginal;  // Must be overridden when DLSS is active!
+    s.low_latency_mode = LowLatencyMode::kOnBoost;
+
+    Expect(acfa_launcher::SaveSettings(s, acfa_toml, f6_ini).ok, "SaveSettings DLSS ok");
+    const auto loaded = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(loaded.upscaler_backend == UpscalerBackend::kDlss, "DLSS backend round-trip");
+    Expect(loaded.upscaler_mode == UpscalerMode::kQuality, "DLSS mode round-trip");
+    Expect(loaded.resolution_scale == ResolutionScale::k2160p_3x,
+           "DLSS restores target resolution_scale from upscaler_base_res");
+    Expect(loaded.low_latency_mode == LowLatencyMode::kOnBoost, "LowLatency On+Boost round-trip");
+
+    const std::string t = ReadAllText(acfa_toml);
+    Expect(t.find("resolution_scale_x = 2") != std::string::npos,
+           "4K DLSS Quality writes 2/1 internal render scale");
+    Expect(t.find("disable_2x_msaa = true") != std::string::npos,
+           "DLSS forces disable_2x_msaa = true");
+    Expect(t.find("swap_post_effect = \"none\"") != std::string::npos,
+           "DLSS forces swap_post_effect = \"none\"");
+
+    const std::string ini = ReadAllText(f6_ini);
+    Expect(ini.find("upscaler_backend=2") != std::string::npos, "upscaler_backend=2 written");
+    Expect(ini.find("upscaler_mode=2") != std::string::npos, "upscaler_mode=2 written");
+    Expect(ini.find("upscaler_target_w=3840") != std::string::npos, "upscaler_target_w=3840");
+    Expect(ini.find("upscaler_target_h=2160") != std::string::npos, "upscaler_target_h=2160");
+    Expect(ini.find("smaa_enabled=0") != std::string::npos, "DLSS forces smaa_enabled=0");
+    Expect(ini.find("ssaa_mode=0") != std::string::npos, "DLSS forces ssaa_mode=0");
+    Expect(ini.find("rubicon_aa_enabled=0") != std::string::npos,
+           "DLSS forces rubicon_aa_enabled=0");
+    Expect(ini.find("low_latency_mode=2") != std::string::npos, "low_latency_mode=2 written");
+    Expect(ini.find("reflex_mode=2") != std::string::npos, "reflex_mode=2 legacy mirror written");
+  }
+
+  // 5. RUBICON-SR Native Res + Low Latency On round-trip
+  {
+    acfa_launcher::LauncherSettings s;
+    s.resolution_scale = ResolutionScale::k1440p_2x;
+    s.upscaler_backend = UpscalerBackend::kRubiconSr;
+    s.upscaler_mode = UpscalerMode::kNativeRes;
+    s.low_latency_mode = LowLatencyMode::kOn;
+
+    Expect(acfa_launcher::SaveSettings(s, acfa_toml, f6_ini).ok, "SaveSettings RUBICON-SR ok");
+    const auto loaded = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(loaded.upscaler_backend == UpscalerBackend::kRubiconSr, "RUBICON-SR backend round-trip");
+    Expect(loaded.upscaler_mode == UpscalerMode::kNativeRes, "RUBICON-SR Native Res round-trip");
+    Expect(loaded.resolution_scale == ResolutionScale::k1440p_2x, "RUBICON-SR base res round-trip");
+    Expect(loaded.low_latency_mode == LowLatencyMode::kOn, "LowLatency On round-trip");
+
+    const std::string ini = ReadAllText(f6_ini);
+    Expect(ini.find("rubicon_aa_enabled=1") != std::string::npos,
+           "RUBICON-SR sets rubicon_aa_enabled=1");
+    Expect(ini.find("rubicon_sr_mode=1") != std::string::npos,
+           "RUBICON-SR Native Res sets rubicon_sr_mode=1");
+    Expect(ini.find("low_latency_mode=1") != std::string::npos, "low_latency_mode=1 written");
+    Expect(ini.find("reflex_mode=1") != std::string::npos, "reflex_mode=1 legacy mirror written");
+  }
+
+  // 5b. AMD FSR (4 / 3.1) Quality & Native Res round-trip
+  {
+    const auto fsr_q = acfa_launcher::ComputeEffectiveResolution(
+        ResolutionScale::k1440p_2x, AaMode::kSmaa, AaMode::kSsaa150x, UpscalerBackend::kFsr,
+        UpscalerMode::kQuality);
+    Expect(fsr_q.x_num == 3 && fsr_q.x_denom == 2 && fsr_q.width == 1920 && fsr_q.height == 1080,
+           "FSR Quality at 1440p -> 3/2 (1920x1080)");
+    Expect(fsr_q.target_width == 2560 && fsr_q.target_height == 1440,
+           "FSR Quality at 1440p target -> 2560x1440");
+
+    acfa_launcher::LauncherSettings s;
+    s.resolution_scale = ResolutionScale::k1440p_2x;
+    s.upscaler_backend = UpscalerBackend::kFsr;
+    s.upscaler_mode = UpscalerMode::kBalanced;
+    s.aa_mode = AaMode::kSmaa;
+    Expect(acfa_launcher::SaveSettings(s, acfa_toml, f6_ini).ok, "SaveSettings FSR Balanced ok");
+    const auto loaded = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(loaded.upscaler_backend == UpscalerBackend::kFsr, "FSR backend round-trip");
+    Expect(loaded.upscaler_mode == UpscalerMode::kBalanced, "FSR Balanced round-trip");
+    Expect(loaded.resolution_scale == ResolutionScale::k1440p_2x, "FSR base res round-trip");
+    Expect(loaded.aa_mode == AaMode::kSmaa, "FSR preserves prior SMAA preference");
+
+    const std::string ini = ReadAllText(f6_ini);
+    Expect(ini.find("upscaler_backend=3") != std::string::npos, "upscaler_backend=3 written for FSR");
+    Expect(ini.find("rubicon_aa_enabled=0") != std::string::npos, "FSR forces rubicon_aa_enabled=0");
+    Expect(ini.find("smaa_enabled=0") != std::string::npos, "FSR suppresses SMAA");
+    const std::string toml = ReadAllText(acfa_toml);
+    Expect(toml.find("disable_2x_msaa = true") != std::string::npos, "FSR suppresses MSAA");
+    Expect(toml.find("swap_post_effect = \"none\"") != std::string::npos, "FSR suppresses FXAA");
+
+    // FSR Native Res (FSR Native AA) + [fsr] key preservation + AA-restore-on-disable
+    {
+      const auto fsr_toml = temp_dir / "fsr_full.toml";
+      const auto fsr_ini = temp_dir / "fsr_full.ini";
+      {
+        std::ofstream out(fsr_ini, std::ios::binary);
+        out << "[fsr]\nfsr_auto_exposure=0\nfsr_sharpness=0.35\nfsr_mip_bias_extra=-0.25\n";
+      }
+      acfa_launcher::LauncherSettings fs;
+      fs.resolution_scale = ResolutionScale::k1440p_2x;
+      fs.upscaler_backend = UpscalerBackend::kFsr;
+      fs.upscaler_mode = UpscalerMode::kNativeRes;
+      fs.aa_mode = AaMode::kSsaa150x;
+      Expect(acfa_launcher::SaveSettings(fs, fsr_toml, fsr_ini).ok, "SaveSettings FSR Native AA ok");
+      const std::string ini_after = ReadAllText(fsr_ini);
+      Expect(ini_after.find("fsr_auto_exposure=0") != std::string::npos,
+             "Launcher preserves [fsr] fsr_auto_exposure");
+      Expect(ini_after.find("fsr_sharpness=0.35") != std::string::npos,
+             "Launcher preserves [fsr] fsr_sharpness");
+      Expect(ini_after.find("fsr_mip_bias_extra=-0.25") != std::string::npos,
+             "Launcher preserves [fsr] fsr_mip_bias_extra");
+
+      auto fs_loaded = acfa_launcher::LoadSettings(fsr_toml, fsr_ini);
+      Expect(fs_loaded.upscaler_backend == UpscalerBackend::kFsr, "FSR Native AA backend reload");
+      Expect(fs_loaded.upscaler_mode == UpscalerMode::kNativeRes, "FSR Native AA mode reload");
+      Expect(fs_loaded.aa_mode == AaMode::kSsaa150x, "FSR preserves prior SSAA preference");
+
+      fs_loaded.upscaler_backend = UpscalerBackend::kOff;
+      Expect(acfa_launcher::SaveSettings(fs_loaded, fsr_toml, fsr_ini).ok, "Disable FSR save ok");
+      const auto fs_off = acfa_launcher::LoadSettings(fsr_toml, fsr_ini);
+      Expect(fs_off.upscaler_backend == UpscalerBackend::kOff, "FSR disabled cleanly");
+      Expect(fs_off.aa_mode == AaMode::kSsaa150x, "Disabling FSR restores prior SSAA 1.5x");
+      Expect(fs_off.resolution_scale == ResolutionScale::k1440p_2x,
+             "Disabling FSR restores 1440p base resolution");
+    }
+
+    // 5c. Intel XeSS Quality + Native Res + [xess] preservation + AA-restore-on-disable
+    {
+      const auto xess_q = acfa_launcher::ComputeEffectiveResolution(
+          ResolutionScale::k1440p_2x, AaMode::kSmaa, AaMode::kSsaa150x, UpscalerBackend::kXess,
+          UpscalerMode::kQuality);
+      Expect(xess_q.x_num == 3 && xess_q.x_denom == 2 && xess_q.width == 1920 &&
+                 xess_q.height == 1080 && xess_q.target_width == 2560 &&
+                 xess_q.target_height == 1440,
+             "XeSS Quality at 1440p -> 3/2 (1920x1080 -> 2560x1440)");
+      const auto xess_naa = acfa_launcher::ComputeEffectiveResolution(
+          ResolutionScale::k1440p_2x, AaMode::kSmaa, AaMode::kSsaa150x, UpscalerBackend::kXess,
+          UpscalerMode::kNativeRes);
+      Expect(xess_naa.x_num == 2 && xess_naa.x_denom == 1 && xess_naa.width == 2560 &&
+                 xess_naa.height == 1440 && xess_naa.target_width == 2560 &&
+                 xess_naa.target_height == 1440,
+             "XeSS Native AA at 1440p -> 2/1 (2560x1440)");
+
+      const auto xess_toml = temp_dir / "xess_full.toml";
+      const auto xess_ini = temp_dir / "xess_full.ini";
+      {
+        std::ofstream out(xess_ini, std::ios::binary);
+        out << "[xess]\nxess_auto_exposure=0\nxess_mip_bias_extra=-0.30\n";
+      }
+      acfa_launcher::LauncherSettings xs;
+      xs.resolution_scale = ResolutionScale::k1440p_2x;
+      xs.upscaler_backend = UpscalerBackend::kXess;
+      xs.upscaler_mode = UpscalerMode::kQuality;
+      xs.aa_mode = AaMode::kSmaa;
+      xs.low_latency_mode = LowLatencyMode::kXell;
+      Expect(acfa_launcher::SaveSettings(xs, xess_toml, xess_ini).ok, "SaveSettings XeSS ok");
+      const std::string ini_after = ReadAllText(xess_ini);
+      Expect(ini_after.find("upscaler_backend=4") != std::string::npos,
+             "upscaler_backend=4 written for XeSS");
+      Expect(ini_after.find("low_latency_mode=4") != std::string::npos,
+             "XeSS test writes low_latency_mode=4 (Intel XeLL)");
+      Expect(ini_after.find("reflex_mode=0") != std::string::npos,
+             "Intel XeLL writes legacy reflex_mode=0");
+      Expect(ini_after.find("xess_auto_exposure=0") != std::string::npos,
+             "Launcher preserves [xess] xess_auto_exposure");
+      Expect(ini_after.find("xess_mip_bias_extra=-0.30") != std::string::npos,
+             "Launcher preserves [xess] xess_mip_bias_extra");
+      Expect(ini_after.find("smaa_enabled=0") != std::string::npos, "XeSS suppresses SMAA");
+
+      auto xs_loaded = acfa_launcher::LoadSettings(xess_toml, xess_ini);
+      Expect(xs_loaded.upscaler_backend == UpscalerBackend::kXess, "XeSS backend reload");
+      Expect(xs_loaded.upscaler_mode == UpscalerMode::kQuality, "XeSS Quality reload");
+      Expect(xs_loaded.low_latency_mode == LowLatencyMode::kXell,
+             "XeSS Intel XeLL low_latency_mode reload");
+      Expect(xs_loaded.aa_mode == AaMode::kSmaa, "XeSS preserves prior SMAA preference");
+
+      xs_loaded.upscaler_mode = UpscalerMode::kNativeRes;
+      xs_loaded.low_latency_mode = LowLatencyMode::kAntiLag2;
+      Expect(acfa_launcher::SaveSettings(xs_loaded, xess_toml, xess_ini).ok,
+             "SaveSettings XeSS Native AA + Anti-Lag 2 ok");
+      const auto xs_naa_loaded = acfa_launcher::LoadSettings(xess_toml, xess_ini);
+      Expect(xs_naa_loaded.upscaler_backend == UpscalerBackend::kXess &&
+                 xs_naa_loaded.upscaler_mode == UpscalerMode::kNativeRes &&
+                 xs_naa_loaded.low_latency_mode == LowLatencyMode::kAntiLag2,
+             "XeSS Native AA + AMD Anti-Lag 2 round-trip");
+
+      xs_loaded.upscaler_backend = UpscalerBackend::kOff;
+      Expect(acfa_launcher::SaveSettings(xs_loaded, xess_toml, xess_ini).ok,
+             "Disable XeSS save ok");
+      const auto xs_off = acfa_launcher::LoadSettings(xess_toml, xess_ini);
+      Expect(xs_off.upscaler_backend == UpscalerBackend::kOff, "XeSS disabled cleanly");
+      Expect(xs_off.aa_mode == AaMode::kSmaa, "Disabling XeSS restores prior SMAA");
+    }
+  }
+
+  // 6. Legacy INI compatibility: rubicon_aa_enabled=1 without upscaler_backend -> kRubiconSr
+  //    and legacy reflex_mode without low_latency_mode, plus low_latency_mode precedence.
+  {
+    const auto legacy_toml = temp_dir / "legacy_rubicon.toml";
+    const auto legacy_ini = temp_dir / "legacy_rubicon.ini";
+    {
+      std::ofstream out(legacy_ini, std::ios::binary);
+      out << "[rubicon_aa]\nrubicon_aa_enabled=1\n[reflex]\nreflex_mode=2\n";
+    }
+    const auto loaded = acfa_launcher::LoadSettings(legacy_toml, legacy_ini);
+    Expect(loaded.upscaler_backend == UpscalerBackend::kRubiconSr,
+           "Legacy rubicon_aa_enabled=1 maps to kRubiconSr");
+    Expect(loaded.low_latency_mode == LowLatencyMode::kOnBoost,
+           "Legacy reflex_mode=2 loads into low_latency_mode");
+
+    const auto prec_ini = temp_dir / "ll_precedence.ini";
+    {
+      std::ofstream out(prec_ini, std::ios::binary);
+      out << "[low_latency]\nlow_latency_mode=1\n[reflex]\nreflex_mode=2\n";
+    }
+    const auto loaded_prec = acfa_launcher::LoadSettings(legacy_toml, prec_ini);
+    Expect(loaded_prec.low_latency_mode == LowLatencyMode::kOn,
+           "low_latency_mode takes precedence over stale reflex_mode");
+
+    // Upgrading a legacy [reflex]-only INI appends [low_latency] while preserving F6 reflex keys.
+    const auto upgrade_toml = temp_dir / "upgrade_reflex.toml";
+    const auto upgrade_ini = temp_dir / "upgrade_reflex.ini";
+    {
+      std::ofstream out(upgrade_ini, std::ios::binary);
+      out << "[reflex]\nreflex_mode=2\nreflex_fps_limit=144\nreflex_markers_enabled=0\n";
+    }
+    auto upg = acfa_launcher::LoadSettings(upgrade_toml, upgrade_ini);
+    Expect(upg.low_latency_mode == LowLatencyMode::kOnBoost,
+           "Legacy [reflex]-only INI loads On+Boost");
+    Expect(acfa_launcher::SaveSettings(upg, upgrade_toml, upgrade_ini).ok,
+           "Upgrading legacy [reflex]-only INI succeeds");
+    const std::string upg_text = ReadAllText(upgrade_ini);
+    Expect(upg_text.find("[low_latency]") != std::string::npos &&
+               upg_text.find("low_latency_mode=2") != std::string::npos,
+           "Upgrade appends [low_latency] low_latency_mode=2");
+    Expect(upg_text.find("reflex_fps_limit=144") != std::string::npos,
+           "Upgrade preserves reflex_fps_limit=144");
+    Expect(upg_text.find("reflex_markers_enabled=0") != std::string::npos,
+           "Upgrade preserves reflex_markers_enabled=0");
+
+    // Verify GPU vendor helpers for Reflex / Anti-Lag 2 / XeLL routing
+    acfa_launcher::GpuAdapterInfo nv{.name = "RTX", .dedicated_vram_mb = 16384, .vendor_id = 0x10DEu, .valid = true};
+    acfa_launcher::GpuAdapterInfo amd{.name = "RX", .dedicated_vram_mb = 16384, .vendor_id = 0x1002u, .valid = true};
+    acfa_launcher::GpuAdapterInfo intel{.name = "Arc", .dedicated_vram_mb = 16384, .vendor_id = 0x8086u, .valid = true};
+    Expect(nv.IsNvidia() && !nv.IsAmd() && !nv.IsIntel(), "GPU vendor helper: NVIDIA");
+    Expect(amd.IsAmd() && !amd.IsNvidia() && !amd.IsIntel(), "GPU vendor helper: AMD");
+    Expect(intel.IsIntel() && !intel.IsNvidia() && !intel.IsAmd(), "GPU vendor helper: Intel");
+  }
+
+  // 7. AA mode preservation across DLSS enable -> reload -> disable round-trip (SMAA, FXAA, SSAA)
+  {
+    const auto aa_toml = temp_dir / "aa_preserve.toml";
+    const auto aa_ini = temp_dir / "aa_preserve.ini";
+    for (const AaMode orig_aa : {AaMode::kSmaa, AaMode::kFxaa, AaMode::kSsaa150x}) {
+      acfa_launcher::LauncherSettings s;
+      s.resolution_scale = ResolutionScale::k1440p_2x;
+      s.upscaler_backend = UpscalerBackend::kDlss;
+      s.upscaler_mode = UpscalerMode::kQuality;
+      s.aa_mode = orig_aa;
+      Expect(acfa_launcher::SaveSettings(s, aa_toml, aa_ini).ok, "SaveSettings DLSS+origAA ok");
+
+      const std::string t = ReadAllText(aa_toml);
+      Expect(t.find("disable_2x_msaa = true") != std::string::npos,
+             "DLSS suppresses MSAA regardless of prior AA");
+      Expect(t.find("swap_post_effect = \"none\"") != std::string::npos,
+             "DLSS suppresses FXAA regardless of prior AA");
+      const std::string ini = ReadAllText(aa_ini);
+      Expect(ini.find("smaa_enabled=0") != std::string::npos,
+             "DLSS suppresses SMAA regardless of prior AA");
+      Expect(ini.find("ssaa_mode=0") != std::string::npos,
+             "DLSS suppresses SSAA regardless of prior AA");
+
+      // Reload while DLSS is still on: launcher_aa_mode preserves user's prior AA preference.
+      auto loaded = acfa_launcher::LoadSettings(aa_toml, aa_ini);
+      Expect(loaded.upscaler_backend == UpscalerBackend::kDlss, "DLSS backend preserved");
+      Expect(loaded.aa_mode == orig_aa, "User AA preference preserved across DLSS reload");
+
+      // Disable DLSS and save: prior AA mode re-engages cleanly and upscaler targets reset to 0.
+      loaded.upscaler_backend = UpscalerBackend::kOff;
+      Expect(acfa_launcher::SaveSettings(loaded, aa_toml, aa_ini).ok, "Disable DLSS save ok");
+      const auto restored = acfa_launcher::LoadSettings(aa_toml, aa_ini);
+      Expect(restored.upscaler_backend == UpscalerBackend::kOff, "Upscaler disabled");
+      Expect(restored.aa_mode == orig_aa, "Prior AA mode re-engaged after disabling DLSS");
+      Expect(restored.resolution_scale == ResolutionScale::k1440p_2x,
+             "Base resolution restored after disabling DLSS");
+      const std::string ini_off = ReadAllText(aa_ini);
+      Expect(ini_off.find("upscaler_target_w=0") != std::string::npos &&
+                 ini_off.find("upscaler_target_h=0") != std::string::npos,
+             "Disabling upscaler resets upscaler_target_w/h to 0");
+      Expect(ini_off.find("rubicon_aa_enabled=0") != std::string::npos,
+             "Disabling upscaler resets rubicon_aa_enabled=0");
+    }
+  }
+
+  // 8. Additional ComputeEffectiveResolution matrix: 900p, 720p, Steam Deck 1280x800, 1080p Perf/Bal
+  {
+    const auto p900_perf = acfa_launcher::ComputeEffectiveResolution(
+        ResolutionScale::k900p_1_25x, AaMode::kMsaaOriginal, AaMode::kSsaa150x,
+        UpscalerBackend::kDlss, UpscalerMode::kPerformance);
+    Expect(p900_perf.width == 1280 && p900_perf.height == 720 && p900_perf.target_width == 1600 &&
+               p900_perf.target_height == 900 && p900_perf.clamped,
+           "900p DLSS Performance clamps to 1x floor (1280x720 -> 1600x900)");
+
+    const auto p720_qual = acfa_launcher::ComputeEffectiveResolution(
+        ResolutionScale::k720p_1x, AaMode::kMsaaOriginal, AaMode::kSsaa150x,
+        UpscalerBackend::kDlss, UpscalerMode::kQuality);
+    Expect(p720_qual.width == 1280 && p720_qual.height == 720 && p720_qual.target_width == 1280 &&
+               p720_qual.target_height == 720 && p720_qual.clamped,
+           "720p DLSS Quality clamps to 1:1 (1280x720)");
+
+    const auto deck_bal = acfa_launcher::ComputeEffectiveResolution(
+        ResolutionScale::k800p_SteamDeck, AaMode::kMsaaOriginal, AaMode::kSsaa150x,
+        UpscalerBackend::kDlss, UpscalerMode::kBalanced);
+    Expect(deck_bal.x_num == 1 && deck_bal.x_denom == 1 && deck_bal.y_num == 5 &&
+               deck_bal.y_denom == 4 && deck_bal.width == 1280 && deck_bal.height == 900 &&
+               deck_bal.present_aspect == "16:10" && deck_bal.ui_resolution == "1280x800" &&
+               deck_bal.clamped,
+           "Steam Deck 1280x800 preserves 16:10 1/1x5/4 and marks clamped");
+
+    const auto p1080_perf = acfa_launcher::ComputeEffectiveResolution(
+        ResolutionScale::k1080p_1_5x, AaMode::kMsaaOriginal, AaMode::kSsaa150x,
+        UpscalerBackend::kDlss, UpscalerMode::kPerformance);
+    Expect(p1080_perf.width == 1280 && p1080_perf.height == 720 && p1080_perf.target_width == 1920 &&
+               p1080_perf.target_height == 1080 && p1080_perf.clamped,
+           "1080p DLSS Performance clamps to 1x floor (1280x720 -> 1920x1080)");
+  }
+
+  // 9. F6 [dlss]/[reflex]/[rubicon_sr] key preservation + explicit upscaler_backend=0 + malformed inputs
+  {
+    const auto f6_pres_toml = temp_dir / "f6_preserve.toml";
+    const auto f6_pres_ini = temp_dir / "f6_preserve.ini";
+    {
+      std::ofstream out(f6_pres_ini, std::ios::binary);
+      out << "[dlss]\n"
+          << "dlss_preset=5\n"
+          << "dlss_auto_exposure=0\n"
+          << "dlss_mip_bias_extra=-0.25\n"
+          << "dlss_jitter_sign_flip=1\n"
+          << "dlss_mv_sign_flip=0\n"
+          << "[reflex]\n"
+          << "reflex_mode=1\n"
+          << "reflex_fps_limit=120\n"
+          << "reflex_markers_enabled=1\n"
+          << "[rubicon_sr]\n"
+          << "rubicon_sr_dynamic_mv=1\n"
+          << "rubicon_sr_mip_bias=-0.50\n";
+    }
+    auto s = acfa_launcher::LoadSettings(f6_pres_toml, f6_pres_ini);
+    s.upscaler_backend = UpscalerBackend::kDlss;
+    s.upscaler_mode = UpscalerMode::kNativeRes;
+    s.low_latency_mode = LowLatencyMode::kOnBoost;
+    Expect(acfa_launcher::SaveSettings(s, f6_pres_toml, f6_pres_ini).ok, "SaveSettings preserves F6 keys");
+    const std::string ini = ReadAllText(f6_pres_ini);
+    Expect(ini.find("dlss_preset=5") != std::string::npos, "Preserves dlss_preset");
+    Expect(ini.find("dlss_auto_exposure=0") != std::string::npos, "Preserves dlss_auto_exposure");
+    Expect(ini.find("dlss_mip_bias_extra=-0.25") != std::string::npos, "Preserves dlss_mip_bias_extra");
+    Expect(ini.find("dlss_jitter_sign_flip=1") != std::string::npos, "Preserves dlss_jitter_sign_flip");
+    Expect(ini.find("reflex_fps_limit=120") != std::string::npos, "Preserves reflex_fps_limit");
+    Expect(ini.find("reflex_markers_enabled=1") != std::string::npos, "Preserves reflex_markers_enabled");
+    Expect(ini.find("rubicon_sr_dynamic_mv=1") != std::string::npos, "Preserves rubicon_sr_dynamic_mv");
+    Expect(ini.find("rubicon_sr_mip_bias=-0.50") != std::string::npos, "Preserves rubicon_sr_mip_bias");
+
+    // Explicit upscaler_backend=0 overrides stale rubicon_aa_enabled=1; out-of-range clamps cleanly.
+    const auto edge_toml = temp_dir / "edge_upscale.toml";
+    const auto edge_ini = temp_dir / "edge_upscale.ini";
+    {
+      std::ofstream out(edge_ini, std::ios::binary);
+      out << "[rubicon_aa]\nrubicon_aa_enabled=1\n"
+          << "[upscaling]\nupscaler_backend=0\nupscaler_mode=99\nupscaler_base_res=invalid\n"
+          << "[reflex]\nreflex_mode=99\n";
+    }
+    const auto edge = acfa_launcher::LoadSettings(edge_toml, edge_ini);
+    Expect(edge.upscaler_backend == UpscalerBackend::kOff,
+           "Explicit upscaler_backend=0 overrides legacy rubicon_aa_enabled=1");
+    Expect(edge.upscaler_mode == UpscalerMode::kNativeRes, "Out-of-range upscaler_mode clamps to 3");
+    Expect(edge.low_latency_mode == LowLatencyMode::kOnBoost,
+           "Out-of-range reflex_mode clamps to 2");
+  }
+
+  // 10. GpuAdapterInfo vendor helpers
+  {
+    acfa_launcher::GpuAdapterInfo g;
+    g.valid = false;
+    g.vendor_id = 0x10DE;
+    Expect(!g.IsNvidia(), "Invalid GpuAdapterInfo is never NVIDIA");
+    g.vendor_id = 0x1002;
+    Expect(!g.IsAmd(), "Invalid GpuAdapterInfo is never AMD");
+    g.vendor_id = 0x8086;
+    Expect(!g.IsIntel(), "Invalid GpuAdapterInfo is never Intel");
+    g.valid = true;
+    g.vendor_id = 0x10DE;
+    Expect(g.IsNvidia() && !g.IsAmd() && !g.IsIntel(), "Valid vendor 0x10DE is NVIDIA");
+    g.vendor_id = 0x1002;
+    Expect(g.IsAmd() && !g.IsNvidia() && !g.IsIntel(), "Valid vendor 0x1002 is AMD");
+    g.vendor_id = 0x8086;
+    Expect(g.IsIntel() && !g.IsNvidia() && !g.IsAmd(), "Valid vendor 0x8086 is Intel");
+  }
 }
 
 void WriteTextFile(const std::filesystem::path& path, const std::string& content) {
@@ -1083,6 +1573,7 @@ int main() {
   TestExtractedFolderValidation(temp_dir);
   TestConfigRoundTripAndPreservation(temp_dir);
   TestSsaaEffectiveResolutionAndRoundTrip(temp_dir);
+  TestUpscalingDlssAndReflexRoundTrip(temp_dir);
   TestSavePathsAndMigration(temp_dir);
   TestUpdaterCore(temp_dir);
 

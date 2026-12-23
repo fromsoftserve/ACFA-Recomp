@@ -48,6 +48,14 @@ class LauncherWindow {
                                              LPARAM lparam,
                                              UINT_PTR subclass_id,
                                              DWORD_PTR ref_data);
+  static LRESULT CALLBACK LowLatencyListSubclassProc(HWND hwnd,
+                                                     UINT msg,
+                                                     WPARAM wparam,
+                                                     LPARAM lparam,
+                                                     UINT_PTR subclass_id,
+                                                     DWORD_PTR ref_data);
+
+  bool IsLowLatencyItemEnabled(int item_idx) const;
 
   LRESULT HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam);
   void OnCreate();
@@ -75,6 +83,7 @@ class LauncherWindow {
   bool RunManualSaveImport(bool allow_replace_existing);
   void RefreshExtractButtonState();
   void RefreshInteractiveControlStates();
+  void SyncUpscalingModeLabels();
   void UpdateFooterSummary();
   void SetBusyState(bool busy);
   void SetStatusText(const std::wstring& title, const std::wstring& detail, COLORREF dot_color);
@@ -139,12 +148,15 @@ class LauncherWindow {
   HWND btn_extract_ = nullptr;
 
   HWND combo_resolution_ = nullptr;
+  HWND combo_upscaling_ = nullptr;
+  HWND combo_upscaling_mode_ = nullptr;
   HWND combo_aa_ = nullptr;
   HWND combo_ao_ = nullptr;
   HWND combo_shading_ = nullptr;
   HWND combo_shadow_res_ = nullptr;
   HWND combo_dof_ = nullptr;
   HWND combo_aniso_ = nullptr;
+  HWND combo_low_latency_ = nullptr;
   HWND check_vsync_ = nullptr;
   HWND check_pcss_ = nullptr;
   HWND check_volfog_ = nullptr;
@@ -160,6 +172,7 @@ class LauncherWindow {
 
   // Hover state tracking for owner-drawn buttons
   HWND hovered_button_ = nullptr;
+  int last_valid_low_latency_idx_ = 0;
   bool vsync_checked_ = true;
   bool pcss_checked_ = false;
   bool volfog_checked_ = false;

@@ -28,6 +28,30 @@ enum class AaMode {
   kSsaaAuto,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=4 (Auto)
 };
 
+enum class UpscalerBackend : int {
+  kOff = 0,
+  kRubiconSr = 1,
+  kDlss = 2,
+  kFsr = 3,
+  kXess = 4,
+};
+
+enum class UpscalerMode : int {
+  kPerformance = 0,
+  kBalanced = 1,
+  kQuality = 2,
+  kNativeRes = 3,  // Native Res (DLAA / FSR Native AA / XeSS Native AA / RUBICON-AA)
+};
+
+enum class LowLatencyMode : int {
+  kOff = 0,
+  kOn = 1,       // NVIDIA Reflex
+  kOnBoost = 2,  // NVIDIA Reflex + Boost
+  kAntiLag2 = 3, // AMD Anti-Lag 2
+  kXell = 4,     // Intel XeLL
+};
+using ReflexMode = LowLatencyMode;
+
 struct EffectiveResolution {
   int x_num = 2;
   int x_denom = 1;
@@ -35,6 +59,8 @@ struct EffectiveResolution {
   int y_denom = 1;
   int width = 2560;
   int height = 1440;
+  int target_width = 2560;
+  int target_height = 1440;
   bool clamped = false;
   std::string present_aspect;
   std::string ui_resolution;
@@ -60,6 +86,9 @@ enum class ShadingModel {
 struct LauncherSettings {
   std::string game_root;
   ResolutionScale resolution_scale = ResolutionScale::k1440p_2x;
+  UpscalerBackend upscaler_backend = UpscalerBackend::kOff;
+  UpscalerMode upscaler_mode = UpscalerMode::kQuality;
+  LowLatencyMode low_latency_mode = LowLatencyMode::kOff;
   bool vsync = true;
   AoMode ao_mode = AoMode::kBitmaskGtao;
   AaMode aa_mode = AaMode::kMsaaOriginal;
@@ -89,9 +118,12 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
 bool IsSsaaMode(AaMode mode);
 int AaModeToSsaaModeInt(AaMode mode);
 AaMode SsaaModeIntToAaMode(int value);
-EffectiveResolution ComputeEffectiveResolution(ResolutionScale base_res,
-                                               AaMode aa_mode,
-                                               AaMode auto_resolved_step = AaMode::kSsaa150x);
+EffectiveResolution ComputeEffectiveResolution(
+    ResolutionScale base_res,
+    AaMode aa_mode,
+    AaMode auto_resolved_step = AaMode::kSsaa150x,
+    UpscalerBackend upscaler_backend = UpscalerBackend::kOff,
+    UpscalerMode upscaler_mode = UpscalerMode::kQuality);
 std::string AaModeToSwapPostEffect(AaMode mode);
 AnisoMode IntToAnisoMode(int value);
 

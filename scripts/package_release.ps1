@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [string]$OutDir = "dist"
 )
@@ -61,7 +61,11 @@ $RequiredInputs = @(
     (Join-Path $RepoRoot "LICENSE"),
     (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md"),
     (Join-Path $RepoRoot "licenses\rexglue\rexglue-COPYING.txt"),
-    (Join-Path $RepoRoot "licenses\rexglue\rexglue-NOTICE.txt")
+    (Join-Path $RepoRoot "licenses\rexglue\rexglue-NOTICE.txt"),
+    (Join-Path $RepoRoot "licenses\streamline\LICENSE.txt"),
+    (Join-Path $RepoRoot "licenses\fidelityfx\LICENSE.txt"),
+    (Join-Path $RepoRoot "licenses\antilag2\LICENSE.txt"),
+    (Join-Path $RepoRoot "licenses\xess\LICENSE.txt")
 )
 foreach ($dll in $RequiredDlls) {
     $RequiredInputs += (Join-Path $AcfaBinDir $dll)
@@ -89,6 +93,145 @@ Copy-Item $RexGlueExe $StageDir
 # Copy required runtime DLLs.
 foreach ($dll in $RequiredDlls) {
     Copy-Item (Join-Path $AcfaBinDir $dll) $StageDir
+}
+
+# Copy NVIDIA Streamline (DLSS / Reflex / PCL) runtime DLLs into streamline/ using an explicit allowlist.
+$ExpectedStreamlineDlls = @(
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+    "nvngx_dlss.dll"
+)
+$StreamlineCandidates = @(
+    (Join-Path $RepoRoot "thirdparty\streamline\bin\x64"),
+    (Join-Path $AcfaBinDir "streamline")
+)
+$StreamlineSrc = $null
+foreach ($cand in $StreamlineCandidates) {
+    if (Test-Path $cand) {
+        $allPresent = $true
+        foreach ($slName in $ExpectedStreamlineDlls) {
+            if (-not (Test-Path (Join-Path $cand $slName))) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $StreamlineSrc = $cand
+            break
+        }
+    }
+}
+if ($StreamlineSrc) {
+    $DlssLicense = Join-Path $RepoRoot "licenses\nvidia-dlss\LICENSE.txt"
+    if (-not (Test-Path $DlssLicense)) {
+        throw "Missing required NVIDIA DLSS license file: $DlssLicense"
+    }
+    $StreamlineDst = Join-Path $StageDir "streamline"
+    New-Item -ItemType Directory -Force -Path $StreamlineDst | Out-Null
+    foreach ($slName in $ExpectedStreamlineDlls) {
+        Copy-Item (Join-Path $StreamlineSrc $slName) $StreamlineDst
+    }
+} else {
+    foreach ($cand in $StreamlineCandidates) {
+        if ((Test-Path $cand) -and ((Get-ChildItem -Path $cand -File -Filter "*.dll").Count -gt 0)) {
+            $missing = $ExpectedStreamlineDlls | Where-Object { -not (Test-Path (Join-Path $cand $_)) }
+            throw "Incomplete Streamline DLL directory '$cand' — missing: $($missing -join ', ')"
+        }
+    }
+    Write-Warning "NVIDIA Streamline runtime DLLs not found; packaging without DLSS/Reflex Streamline binaries."
+}
+
+# Copy AMD FidelityFX SDK 2.4 (FSR 4 / FSR 3.1) signed runtime DLLs into fidelityfx/ using an explicit allowlist.
+$ExpectedFidelityFxDlls = @(
+    "amd_fidelityfx_loader_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll"
+)
+$FidelityFxCandidates = @(
+    (Join-Path $RepoRoot "thirdparty\fidelityfx\bin\x64"),
+    (Join-Path $AcfaBinDir "fidelityfx")
+)
+$FidelityFxSrc = $null
+foreach ($cand in $FidelityFxCandidates) {
+    if (Test-Path $cand) {
+        $allPresent = $true
+        foreach ($ffxName in $ExpectedFidelityFxDlls) {
+            if (-not (Test-Path (Join-Path $cand $ffxName))) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $FidelityFxSrc = $cand
+            break
+        }
+    }
+}
+if ($FidelityFxSrc) {
+    $FfxLicense = Join-Path $RepoRoot "licenses\fidelityfx\LICENSE.txt"
+    if (-not (Test-Path $FfxLicense)) {
+        throw "Missing required FidelityFX license file: $FfxLicense"
+    }
+    $FidelityFxDst = Join-Path $StageDir "fidelityfx"
+    New-Item -ItemType Directory -Force -Path $FidelityFxDst | Out-Null
+    foreach ($ffxName in $ExpectedFidelityFxDlls) {
+        Copy-Item (Join-Path $FidelityFxSrc $ffxName) $FidelityFxDst
+    }
+} else {
+    foreach ($cand in $FidelityFxCandidates) {
+        if ((Test-Path $cand) -and ((Get-ChildItem -Path $cand -File -Filter "*.dll").Count -gt 0)) {
+            $missing = $ExpectedFidelityFxDlls | Where-Object { -not (Test-Path (Join-Path $cand $_)) }
+            throw "Incomplete FidelityFX DLL directory '$cand' — missing: $($missing -join ', ')"
+        }
+    }
+    Write-Warning "AMD FidelityFX SDK 2.4 runtime DLLs not found; packaging without FSR 4/3.1 binaries."
+}
+
+# Copy Intel XeSS SDK 3.0.2 (XeSS SR/AA + XeLL) runtime DLLs into xess/ using an explicit allowlist.
+$ExpectedXessDlls = @(
+    "libxess.dll",
+    "libxell.dll"
+)
+$XessCandidates = @(
+    (Join-Path $RepoRoot "thirdparty\xess\bin\x64"),
+    (Join-Path $AcfaBinDir "xess")
+)
+$XessSrc = $null
+foreach ($cand in $XessCandidates) {
+    if (Test-Path $cand) {
+        $allPresent = $true
+        foreach ($xessName in $ExpectedXessDlls) {
+            if (-not (Test-Path (Join-Path $cand $xessName))) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $XessSrc = $cand
+            break
+        }
+    }
+}
+if ($XessSrc) {
+    $XessLicense = Join-Path $RepoRoot "licenses\xess\LICENSE.txt"
+    if (-not (Test-Path $XessLicense)) {
+        throw "Missing required Intel XeSS license file: $XessLicense"
+    }
+    $XessDst = Join-Path $StageDir "xess"
+    New-Item -ItemType Directory -Force -Path $XessDst | Out-Null
+    foreach ($xessName in $ExpectedXessDlls) {
+        Copy-Item (Join-Path $XessSrc $xessName) $XessDst
+    }
+} else {
+    foreach ($cand in $XessCandidates) {
+        if ((Test-Path $cand) -and ((Get-ChildItem -Path $cand -File -Filter "*.dll").Count -gt 0)) {
+            $missing = $ExpectedXessDlls | Where-Object { -not (Test-Path (Join-Path $cand $_)) }
+            throw "Incomplete Intel XeSS DLL directory '$cand' — missing: $($missing -join ', ')"
+        }
+    }
+    Write-Warning "Intel XeSS SDK 3.0.2 runtime DLLs not found; packaging without XeSS/XeLL binaries."
 }
 
 # Copy clean config templates (NEVER copy out/build/.../acfa.toml).

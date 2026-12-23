@@ -1,0 +1,13 @@
+NVIDIA DLSS SDK Redistributable Notice (`nvngx_dlss.dll`)
+============================================================
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+`streamline/nvngx_dlss.dll` is a proprietary redistributable binary provided as
+part of the NVIDIA DLSS SDK / NVIDIA Streamline SDK and is governed by the
+NVIDIA RTX SDKs License Agreement:
+https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt
+
+This binary is loaded dynamically at runtime on supported NVIDIA RTX GPUs and
+is not covered by the BSD-3-Clause or MIT licenses of the surrounding open-source
+components.

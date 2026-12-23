@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
+#include <vssym32.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -27,9 +28,9 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"AcfaPcPortLauncherWindow";
 constexpr wchar_t kWindowTitle[] = L"AC: For Answer PC Remaster Launcher";
 
-// Exact 16:10 aspect ratio matching launcher_bg.jpg (1200x749 = 1.6021:1).
+// Slightly taller than 16:10 to comfortably fit Upscaling, Mode, and Low Latency rows.
 constexpr int kClientLogicalW = 920;
-constexpr int kClientLogicalH = 574;
+constexpr int kClientLogicalH = 626;
 
 constexpr UINT kMsgExtractProgress = WM_APP + 1;
 constexpr UINT kMsgExtractComplete = WM_APP + 2;
@@ -41,6 +42,7 @@ constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeFallback = 19;
 
 constexpr UINT_PTR kButtonSubclassId = 1;
+constexpr UINT_PTR kLowLatencyListSubclassId = 2;
 
 // Control IDs
 enum ControlId : WORD {
@@ -49,12 +51,15 @@ enum ControlId : WORD {
   kIdBtnBrowseFolder = 1003,
   kIdBtnExtract = 1004,
   kIdComboResolution = 1101,
+  kIdComboUpscaling = 1111,
+  kIdComboUpscalingMode = 1112,
   kIdComboAa = 1102,
   kIdComboAo = 1103,
   kIdComboShading = 1104,
   kIdComboShadowRes = 1105,
   kIdComboDof = 1106,
   kIdComboAniso = 1107,
+  kIdComboLowLatency = 1113,
   kIdCheckVsync = 1108,
   kIdCheckPcss = 1109,
   kIdCheckVolfog = 1110,
@@ -99,10 +104,10 @@ constexpr int kBadgeH = 36;
 constexpr int kCreditsX = 16;
 constexpr int kCreditsY = 56;
 constexpr int kCreditsW = 398;
-constexpr int kCreditsH = 118;
+constexpr int kCreditsH = 135;
 
 constexpr int kFooterPillX = 16;
-constexpr int kFooterPillY = 516;
+constexpr int kFooterPillY = 566;
 constexpr int kFooterPillW = 398;
 constexpr int kFooterPillH = 44;
 
@@ -118,18 +123,18 @@ constexpr int kCard1Y = 12;
 constexpr int kCard1H = 136;
 
 constexpr int kCard2Y = 156;
-constexpr int kCard2H = 294;
+constexpr int kCard2H = 344;
 
-constexpr int kActionRowY = 470;
+constexpr int kActionRowY = 520;
 constexpr int kActionRowH = 38;
 
 constexpr int kUpdateBannerX = 420;
-constexpr int kUpdateBannerY = 452;
+constexpr int kUpdateBannerY = 502;
 constexpr int kUpdateBannerW = 154;
 constexpr int kUpdateBannerH = 16;
 
-constexpr int kGraphicsRowY0 = 188;
-constexpr int kGraphicsRowStep = 31;
+constexpr int kGraphicsRowY0 = 186;
+constexpr int kGraphicsRowStep = 27;
 
 std::wstring Utf8ToWide(const std::string& utf8) {
   if (utf8.empty()) {
@@ -696,9 +701,9 @@ void LauncherWindow::CreateCompositedBackground() {
   {
     Gdiplus::Pen div_pen(Gdiplus::Color(135, 62, 74, 92), 1.0f);
     g.DrawLine(&div_pen, static_cast<Gdiplus::REAL>(Scale(442)),
-               static_cast<Gdiplus::REAL>(Scale(408)),
+               static_cast<Gdiplus::REAL>(Scale(460)),
                static_cast<Gdiplus::REAL>(Scale(888)),
-               static_cast<Gdiplus::REAL>(Scale(408)));
+               static_cast<Gdiplus::REAL>(Scale(460)));
   }
 
   // Static crisp GDI text painted onto the cached background.
@@ -735,10 +740,12 @@ void LauncherWindow::CreateCompositedBackground() {
       {L"Xenia Project", L" \u2014 Ben Vanik & Contributors (Xenos GPU & VFS)"},
       {L"SDL3 \u2022 Dear ImGui \u2022 FFmpeg", L" \u2014 Input, Overlay & Media"},
       {L"SMAA (iryoku / J. Jimenez)", L" \u2014 Subpixel Morphological AA"},
+      {L"Streamline \u2022 FidelityFX \u2022 XeSS",
+       L" \u2014 DLSS, FSR, XeSS, Reflex, Anti-Lag 2, XeLL"},
       {L"DirectX 12 \u2022 LLVM/Clang", L" \u2014 D3D12 Backend & Toolchain"},
   };
   SelectObject(composited_bg_dc_, font_small_);
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     RECT row_rc = ScaleRect(28, 84 + (i * 17), 374, 16);
     RECT measure_rc = row_rc;
     DrawTextW(composited_bg_dc_, kCredits[i].name, -1, &measure_rc,
@@ -771,17 +778,20 @@ void LauncherWindow::CreateCompositedBackground() {
   // Card 2 row labels
   const wchar_t* row_labels[] = {
       L"Internal Resolution",
+      L"Upscaling",
+      L"Upscaling Mode",
       L"Anti-Aliasing",
       L"Ambient Occlusion",
       L"Shading Model",
       L"Shadow Resolution",
       L"Depth of Field",
       L"Anisotropic Filtering",
+      L"Low Latency (Reflex/Anti-Lag/XeLL)",
   };
   SelectObject(composited_bg_dc_, font_body_);
   SetTextColor(composited_bg_dc_, kColorText);
-  for (int i = 0; i < 7; ++i) {
-    RECT lbl_rc = ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 184, 22);
+  for (int i = 0; i < 10; ++i) {
+    RECT lbl_rc = ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 188, 22);
     DrawTextW(composited_bg_dc_, row_labels[i], -1, &lbl_rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
   }
@@ -933,6 +943,48 @@ LRESULT CALLBACK LauncherWindow::ButtonSubclassProc(HWND hwnd,
   return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
 
+bool LauncherWindow::IsLowLatencyItemEnabled(int item_idx) const {
+  if (item_idx <= 0) {
+    return true;  // Off is always selectable.
+  }
+  if (!gpu_info_.valid) {
+    return true;  // If GPU probing failed, allow all options.
+  }
+  switch (item_idx) {
+    case 1:  // NVIDIA Reflex
+    case 2:  // NVIDIA Reflex + Boost
+      return gpu_info_.IsNvidia();
+    case 3:  // AMD Anti-Lag 2
+      return gpu_info_.IsAmd();
+    case 4:  // Intel XeLL
+      return gpu_info_.IsIntel();
+    default:
+      return false;
+  }
+}
+
+LRESULT CALLBACK LauncherWindow::LowLatencyListSubclassProc(HWND hwnd,
+                                                            UINT msg,
+                                                            WPARAM wparam,
+                                                            LPARAM lparam,
+                                                            UINT_PTR subclass_id,
+                                                            DWORD_PTR ref_data) {
+  auto* self = reinterpret_cast<LauncherWindow*>(ref_data);
+  if (self && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK)) {
+    const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lparam);
+    if (HIWORD(hit) == 0) {
+      const int idx = static_cast<int>(LOWORD(hit));
+      if (!self->IsLowLatencyItemEnabled(idx)) {
+        return 0;  // Block clicking grayed-out vendor options.
+      }
+    }
+  }
+  if (msg == WM_NCDESTROY) {
+    RemoveWindowSubclass(hwnd, &LauncherWindow::LowLatencyListSubclassProc, subclass_id);
+  }
+  return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+
 LRESULT LauncherWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
   switch (msg) {
     case WM_CREATE:
@@ -1051,6 +1103,7 @@ void LauncherWindow::OnCreate() {
   CreateCompositedBackground();
   BuildControls();
   ApplySettingsToControls(settings_);
+  RefreshInteractiveControlStates();
   UpdateFooterSummary();
   RefreshValidation();
   central_user_root_ = acfa::GetCentralUserRoot();
@@ -1127,7 +1180,20 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_resolution_, L"1440p (2x)");
   AddComboItem(combo_resolution_, L"2160p / 4K (3x)");
 
-  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 1), 256, 220);
+  combo_upscaling_ = make_combo(kIdComboUpscaling, 632, kGraphicsRowY0 + (kGraphicsRowStep * 1), 256, 200);
+  AddComboItem(combo_upscaling_, L"Off");
+  AddComboItem(combo_upscaling_, L"NVIDIA DLSS");
+  AddComboItem(combo_upscaling_, L"AMD FSR (4 / 3.1)");
+  AddComboItem(combo_upscaling_, L"Intel XeSS");
+  AddComboItem(combo_upscaling_, L"RUBICON-SR");
+
+  combo_upscaling_mode_ = make_combo(kIdComboUpscalingMode, 632, kGraphicsRowY0 + (kGraphicsRowStep * 2), 256, 180);
+  AddComboItem(combo_upscaling_mode_, L"Performance");
+  AddComboItem(combo_upscaling_mode_, L"Balanced");
+  AddComboItem(combo_upscaling_mode_, L"Quality");
+  AddComboItem(combo_upscaling_mode_, L"Native Res (DLAA)");
+
+  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 3), 256, 220);
   AddComboItem(combo_aa_, L"Original (2x MSAA)");
   AddComboItem(combo_aa_, L"FXAA");
   AddComboItem(combo_aa_, L"SMAA");
@@ -1136,31 +1202,64 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_aa_, L"SSAA (2x)");
   AddComboItem(combo_aa_, L"SSAA (Auto)");
 
-  combo_ao_ = make_combo(kIdComboAo, 632, kGraphicsRowY0 + (kGraphicsRowStep * 2), 256, 160);
+  combo_ao_ = make_combo(kIdComboAo, 632, kGraphicsRowY0 + (kGraphicsRowStep * 4), 256, 160);
   AddComboItem(combo_ao_, L"Original");
   AddComboItem(combo_ao_, L"Bitmask GTAO");
 
-  combo_shading_ = make_combo(kIdComboShading, 632, kGraphicsRowY0 + (kGraphicsRowStep * 3), 256, 160);
+  combo_shading_ = make_combo(kIdComboShading, 632, kGraphicsRowY0 + (kGraphicsRowStep * 5), 256, 160);
   AddComboItem(combo_shading_, L"Original (Unnormalized Phong)");
   AddComboItem(combo_shading_, L"GGX Diffuse/Specular");
 
-  combo_shadow_res_ = make_combo(kIdComboShadowRes, 632, kGraphicsRowY0 + (kGraphicsRowStep * 4), 256, 160);
+  combo_shadow_res_ = make_combo(kIdComboShadowRes, 632, kGraphicsRowY0 + (kGraphicsRowStep * 6), 256, 160);
   AddComboItem(combo_shadow_res_, L"Original (1920x1920)");
   AddComboItem(combo_shadow_res_, L"2x (3840x3840)");
 
-  combo_dof_ = make_combo(kIdComboDof, 632, kGraphicsRowY0 + (kGraphicsRowStep * 5), 256, 160);
+  combo_dof_ = make_combo(kIdComboDof, 632, kGraphicsRowY0 + (kGraphicsRowStep * 7), 256, 160);
   AddComboItem(combo_dof_, L"On");
   AddComboItem(combo_dof_, L"Off");
 
-  combo_aniso_ = make_combo(kIdComboAniso, 632, kGraphicsRowY0 + (kGraphicsRowStep * 6), 256, 160);
+  combo_aniso_ = make_combo(kIdComboAniso, 632, kGraphicsRowY0 + (kGraphicsRowStep * 8), 256, 160);
   AddComboItem(combo_aniso_, L"Off");
   AddComboItem(combo_aniso_, L"4x");
   AddComboItem(combo_aniso_, L"8x");
   AddComboItem(combo_aniso_, L"16x");
 
-  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 418, 68, 22);
-  check_pcss_ = make_check(kIdCheckPcss, L"NVIDIA PCSS Shadows", 516, 418, 160, 22);
-  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Experimental)", 682, 418, 208, 22);
+  combo_low_latency_ = CreateWindowExW(
+      0, L"COMBOBOX", L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
+          CBS_HASSTRINGS,
+      Scale(632), Scale(kGraphicsRowY0 + (kGraphicsRowStep * 9)), Scale(256), Scale(200), hwnd_,
+      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdComboLowLatency)), instance_, nullptr);
+  SendMessageW(combo_low_latency_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+  TrySetDarkTheme(combo_low_latency_, L"DarkMode_CFD");
+  if (combo_resolution_) {
+    const LRESULT edit_h =
+        SendMessageW(combo_resolution_, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0);
+    const LRESULT list_h = SendMessageW(combo_resolution_, CB_GETITEMHEIGHT, 0, 0);
+    if (edit_h > 0) {
+      SendMessageW(combo_low_latency_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), edit_h);
+    }
+    if (list_h > 0) {
+      SendMessageW(combo_low_latency_, CB_SETITEMHEIGHT, 0, list_h);
+    }
+  }
+  AddComboItem(combo_low_latency_, L"Off");
+  AddComboItem(combo_low_latency_, L"NVIDIA Reflex");
+  AddComboItem(combo_low_latency_, L"NVIDIA Reflex + Boost");
+  AddComboItem(combo_low_latency_, L"AMD Anti-Lag 2");
+  AddComboItem(combo_low_latency_, L"Intel XeLL");
+  {
+    COMBOBOXINFO cbi{};
+    cbi.cbSize = sizeof(cbi);
+    if (GetComboBoxInfo(combo_low_latency_, &cbi) && cbi.hwndList) {
+      SetWindowSubclass(cbi.hwndList, &LauncherWindow::LowLatencyListSubclassProc,
+                        kLowLatencyListSubclassId, reinterpret_cast<DWORD_PTR>(this));
+    }
+  }
+
+  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 468, 68, 22);
+  check_pcss_ = make_check(kIdCheckPcss, L"NVIDIA PCSS Shadows", 516, 468, 160, 22);
+  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Experimental)", 682, 468, 208, 22);
 
   // --- Hover Tooltips for all Graphics Options ---
   tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -1182,8 +1281,21 @@ void LauncherWindow::BuildControls() {
         L"\u2022 1080p (1.5x): Great balance for 1080p monitors.\n"
         L"\u2022 1440p (2x): Sharp image with great performance (Recommended).\n"
         L"\u2022 2160p / 4K (3x): Ultra-crisp detail and edges; highest GPU load.";
+    constexpr const wchar_t* kTipUpscaling =
+        L"Temporal upscaling & AI anti-aliasing (replaces standard Anti-Aliasing).\n"
+        L"\u2022 Off: Use the standard Anti-Aliasing dropdown below.\n"
+        L"\u2022 NVIDIA DLSS: AI Super Resolution & DLAA via NVIDIA Streamline (RTX GPUs; auto-falls back to RUBICON-SR on non-RTX GPUs).\n"
+        L"\u2022 AMD FSR (4 / 3.1): FidelityFX SDK 2.4 upscaling & Native AA (FSR 4 ML on RDNA 4; automatic FSR 3.1 on all other DX12 GPUs).\n"
+        L"\u2022 Intel XeSS: AI upscaling & Native AA (native XMX on Intel Arc; cross-vendor DP4a SM 6.4 on NVIDIA & AMD GPUs).\n"
+        L"\u2022 RUBICON-SR: Hardware-agnostic D3D12 temporal upscaler & native AA (works on all GPUs).";
+    constexpr const wchar_t* kTipUpscalingMode =
+        L"Selects internal render resolution relative to your target Resolution above.\n"
+        L"\u2022 Performance: ~50% internal scale for maximum FPS.\n"
+        L"\u2022 Balanced: ~58-63% internal scale balancing speed and clarity.\n"
+        L"\u2022 Quality: ~67-75% internal scale for near-native sharpness.\n"
+        L"\u2022 Native Res (DLAA / FSR Native AA / XeSS Native AA / RUBICON-AA): Full 100% native resolution with AI/temporal anti-aliasing.";
     constexpr const wchar_t* kTipAa =
-        L"Smooths jagged edges on mechs, geometry, and fine silhouettes.\n"
+        L"Smooths jagged edges on mechs, geometry, and fine silhouettes (disabled when Upscaling is enabled).\n"
         L"\u2022 Original (2x MSAA): Native Xbox 360 hardware AA with zero blur.\n"
         L"\u2022 FXAA: Fast full-screen edge smoothing with slight softness.\n"
         L"\u2022 SMAA: High-quality pre-HUD edge smoothing that keeps textures sharp.\n"
@@ -1209,6 +1321,11 @@ void LauncherWindow::BuildControls() {
         L"Sharpens ground, road, and armor textures viewed at steep angles.\n"
         L"\u2022 Off: Vanilla filtering (blurrier surfaces at a distance).\n"
         L"\u2022 4x / 8x / 16x: Progressively crisper angled textures; 16x is virtually free on modern GPUs.";
+    constexpr const wchar_t* kTipLowLatency =
+        L"Reduces input-to-display latency by synchronizing CPU frame pacing with the GPU.\n"
+        L"\u2022 NVIDIA GPUs: Uses NVIDIA Reflex (On / On + Boost; Boost keeps GPU clocks high in CPU-bound scenes).\n"
+        L"\u2022 AMD GPUs (RDNA 1+, Adrenalin 24.7.1+): Uses AMD Radeon Anti-Lag 2 (press Alt+Shift+L in-game for Latency Monitor).\n"
+        L"\u2022 Intel GPUs (Arc / compatible Xe): Uses Intel Xe Low Latency (XeLL).";
     constexpr const wchar_t* kTipVsync =
         L"Syncs frame delivery to your monitor's refresh rate to prevent screen tearing. "
         L"Turn off for slightly lower input latency.";
@@ -1220,19 +1337,23 @@ void LauncherWindow::BuildControls() {
         L"Higher GPU cost and still under active development.";
 
     AddControlTooltip(combo_resolution_, kTipResolution);
+    AddControlTooltip(combo_upscaling_, kTipUpscaling);
+    AddControlTooltip(combo_upscaling_mode_, kTipUpscalingMode);
     AddControlTooltip(combo_aa_, kTipAa);
     AddControlTooltip(combo_ao_, kTipAo);
     AddControlTooltip(combo_shading_, kTipShading);
     AddControlTooltip(combo_shadow_res_, kTipShadowRes);
     AddControlTooltip(combo_dof_, kTipDof);
     AddControlTooltip(combo_aniso_, kTipAniso);
+    AddControlTooltip(combo_low_latency_, kTipLowLatency);
 
     const wchar_t* label_tips[] = {
-        kTipResolution, kTipAa, kTipAo, kTipShading, kTipShadowRes, kTipDof, kTipAniso,
+        kTipResolution, kTipUpscaling, kTipUpscalingMode, kTipAa,    kTipAo,
+        kTipShading,    kTipShadowRes, kTipDof,           kTipAniso, kTipLowLatency,
     };
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 10; ++i) {
       AddRectTooltip(static_cast<UINT_PTR>(2000 + i),
-                     ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 184, 22),
+                     ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 188, 22),
                      label_tips[i]);
     }
 
@@ -1305,6 +1426,29 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   }
   SetComboSelection(combo_resolution_, res_idx);
 
+  int up_idx = 0;
+  switch (settings.upscaler_backend) {
+    case UpscalerBackend::kOff:
+      up_idx = 0;
+      break;
+    case UpscalerBackend::kDlss:
+      up_idx = 1;
+      break;
+    case UpscalerBackend::kFsr:
+      up_idx = 2;
+      break;
+    case UpscalerBackend::kXess:
+      up_idx = 3;
+      break;
+    case UpscalerBackend::kRubiconSr:
+      up_idx = 4;
+      break;
+  }
+  SetComboSelection(combo_upscaling_, up_idx);
+  SetComboSelection(combo_upscaling_mode_,
+                    std::clamp(static_cast<int>(settings.upscaler_mode), 0, 3));
+  SyncUpscalingModeLabels();
+
   int aa_idx = 0;
   switch (settings.aa_mode) {
     case AaMode::kMsaaOriginal:
@@ -1357,6 +1501,13 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   }
   SetComboSelection(combo_aniso_, aniso_idx);
 
+  int ll_idx = std::clamp(static_cast<int>(settings.low_latency_mode), 0, 4);
+  if (!IsLowLatencyItemEnabled(ll_idx)) {
+    ll_idx = 0;
+  }
+  last_valid_low_latency_idx_ = ll_idx;
+  SetComboSelection(combo_low_latency_, ll_idx);
+
   vsync_checked_ = settings.vsync;
   pcss_checked_ = settings.nvidia_pcss;
   volfog_checked_ = settings.volumetric_fog;
@@ -1388,6 +1539,39 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
       break;
     default:
       out.resolution_scale = ResolutionScale::k1440p_2x;
+      break;
+  }
+
+  switch (GetComboSelection(combo_upscaling_, 0)) {
+    case 1:
+      out.upscaler_backend = UpscalerBackend::kDlss;
+      break;
+    case 2:
+      out.upscaler_backend = UpscalerBackend::kFsr;
+      break;
+    case 3:
+      out.upscaler_backend = UpscalerBackend::kXess;
+      break;
+    case 4:
+      out.upscaler_backend = UpscalerBackend::kRubiconSr;
+      break;
+    default:
+      out.upscaler_backend = UpscalerBackend::kOff;
+      break;
+  }
+
+  switch (GetComboSelection(combo_upscaling_mode_, 2)) {
+    case 0:
+      out.upscaler_mode = UpscalerMode::kPerformance;
+      break;
+    case 1:
+      out.upscaler_mode = UpscalerMode::kBalanced;
+      break;
+    case 3:
+      out.upscaler_mode = UpscalerMode::kNativeRes;
+      break;
+    default:
+      out.upscaler_mode = UpscalerMode::kQuality;
       break;
   }
 
@@ -1444,6 +1628,24 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
       break;
   }
 
+  switch (GetComboSelection(combo_low_latency_, 0)) {
+    case 1:
+      out.low_latency_mode = LowLatencyMode::kOn;
+      break;
+    case 2:
+      out.low_latency_mode = LowLatencyMode::kOnBoost;
+      break;
+    case 3:
+      out.low_latency_mode = LowLatencyMode::kAntiLag2;
+      break;
+    case 4:
+      out.low_latency_mode = LowLatencyMode::kXell;
+      break;
+    default:
+      out.low_latency_mode = LowLatencyMode::kOff;
+      break;
+  }
+
   out.vsync = vsync_checked_;
   out.nvidia_pcss = pcss_checked_;
   out.volumetric_fog = volfog_checked_;
@@ -1478,12 +1680,98 @@ void LauncherWindow::RefreshValidation() {
   RefreshExtractButtonState();
 }
 
+void LauncherWindow::SyncUpscalingModeLabels() {
+  if (!combo_upscaling_ || !combo_upscaling_mode_) {
+    return;
+  }
+  const int up_sel = GetComboSelection(combo_upscaling_, 0);
+  const int cur_mode_sel = GetComboSelection(combo_upscaling_mode_, 2);
+  const wchar_t* native_label = L"Native Res (DLAA)";
+  if (up_sel == 2) {
+    native_label = L"Native Res (FSR Native AA)";
+  } else if (up_sel == 3) {
+    native_label = L"Native Res (XeSS Native AA)";
+  } else if (up_sel == 4) {
+    native_label = L"Native Res (RUBICON-AA)";
+  }
+  if (SendMessageW(combo_upscaling_mode_, CB_GETCOUNT, 0, 0) >= 4) {
+    SendMessageW(combo_upscaling_mode_, CB_DELETESTRING, 3, 0);
+  }
+  SendMessageW(combo_upscaling_mode_, CB_INSERTSTRING, 3,
+               reinterpret_cast<LPARAM>(native_label));
+  SetComboSelection(combo_upscaling_mode_, std::clamp(cur_mode_sel, 0, 3));
+}
+
 void LauncherWindow::UpdateFooterSummary() {
   if (!combo_resolution_ || !combo_aa_) {
     return;
   }
   const LauncherSettings cur = GatherSettingsFromControls();
-  if (IsSsaaMode(cur.aa_mode)) {
+  if (cur.upscaler_backend != UpscalerBackend::kOff) {
+    const EffectiveResolution eff = ComputeEffectiveResolution(
+        cur.resolution_scale, cur.aa_mode, cur.ssaa_auto_resolved_step, cur.upscaler_backend,
+        cur.upscaler_mode);
+    const bool is_dlss = (cur.upscaler_backend == UpscalerBackend::kDlss);
+    const bool is_fsr = (cur.upscaler_backend == UpscalerBackend::kFsr);
+    const bool is_xess = (cur.upscaler_backend == UpscalerBackend::kXess);
+    const bool is_native = (eff.width == eff.target_width && eff.height == eff.target_height);
+    auto mode_label = [](UpscalerMode m) -> const wchar_t* {
+      switch (m) {
+        case UpscalerMode::kPerformance:
+          return L"Performance";
+        case UpscalerMode::kBalanced:
+          return L"Balanced";
+        case UpscalerMode::kQuality:
+          return L"Quality";
+        case UpscalerMode::kNativeRes:
+          return L"Native Res";
+      }
+      return L"Quality";
+    };
+    if (is_native) {
+      const wchar_t* native_prefix = is_dlss ? L"DLSS Native Res (DLAA): "
+                                             : (is_fsr ? L"FSR Native Res (Native AA): "
+                                                       : (is_xess ? L"XeSS Native Res (Native AA): "
+                                                                  : L"RUBICON-SR Native Res: "));
+      footer_config_text_ = std::wstring(native_prefix) + std::to_wstring(eff.width) + L"x" +
+                            std::to_wstring(eff.height);
+    } else {
+      const wchar_t* up_prefix =
+          is_dlss ? L"DLSS " : (is_fsr ? L"FSR " : (is_xess ? L"XeSS " : L"RUBICON-SR "));
+      footer_config_text_ = std::wstring(up_prefix) +
+                            std::wstring(mode_label(cur.upscaler_mode)) + L": " +
+                            std::to_wstring(eff.width) + L"x" + std::to_wstring(eff.height) +
+                            L" -> " + std::to_wstring(eff.target_width) + L"x" +
+                            std::to_wstring(eff.target_height);
+      if (eff.clamped) {
+        footer_config_text_ += L" (1x min)";
+      }
+    }
+    auto low_latency_suffix = [&]() -> std::wstring {
+      switch (cur.low_latency_mode) {
+        case LowLatencyMode::kOn:
+          return (gpu_info_.valid && !gpu_info_.IsNvidia()) ? L" | Reflex (NVIDIA GPU)"
+                                                            : L" | Reflex On";
+        case LowLatencyMode::kOnBoost:
+          return (gpu_info_.valid && !gpu_info_.IsNvidia()) ? L" | Reflex (NVIDIA GPU)"
+                                                            : L" | Reflex Boost";
+        case LowLatencyMode::kAntiLag2:
+          return (gpu_info_.valid && !gpu_info_.IsAmd()) ? L" | Anti-Lag 2 (AMD GPU)"
+                                                         : L" | Anti-Lag 2";
+        case LowLatencyMode::kXell:
+          return (gpu_info_.valid && !gpu_info_.IsIntel()) ? L" | XeLL (Intel GPU)"
+                                                           : L" | XeLL";
+        default:
+          return {};
+      }
+    };
+    const bool non_nvidia = gpu_info_.valid && !gpu_info_.IsNvidia();
+    if (is_dlss && non_nvidia) {
+      footer_config_text_ += L" (Non-NVIDIA: RUBICON-SR fallback)";
+    } else {
+      footer_config_text_ += low_latency_suffix();
+    }
+  } else if (IsSsaaMode(cur.aa_mode)) {
     const EffectiveResolution eff = ComputeEffectiveResolution(
         cur.resolution_scale, cur.aa_mode, cur.ssaa_auto_resolved_step);
     auto step_label = [](AaMode mode) -> const wchar_t* {
@@ -1515,9 +1803,56 @@ void LauncherWindow::UpdateFooterSummary() {
                             std::to_wstring(eff.width) + L"x" + std::to_wstring(eff.height) +
                             (eff.clamped ? L" (4x max)" : L" (Lanczos2)");
     }
+    switch (cur.low_latency_mode) {
+      case LowLatencyMode::kOn:
+        footer_config_text_ += (gpu_info_.valid && !gpu_info_.IsNvidia())
+                                   ? L" | Reflex (NVIDIA GPU)"
+                                   : L" | Reflex On";
+        break;
+      case LowLatencyMode::kOnBoost:
+        footer_config_text_ += (gpu_info_.valid && !gpu_info_.IsNvidia())
+                                   ? L" | Reflex (NVIDIA GPU)"
+                                   : L" | Reflex Boost";
+        break;
+      case LowLatencyMode::kAntiLag2:
+        footer_config_text_ += (gpu_info_.valid && !gpu_info_.IsAmd())
+                                   ? L" | Anti-Lag 2 (AMD GPU)"
+                                   : L" | Anti-Lag 2";
+        break;
+      case LowLatencyMode::kXell:
+        footer_config_text_ +=
+            (gpu_info_.valid && !gpu_info_.IsIntel()) ? L" | XeLL (Intel GPU)" : L" | XeLL";
+        break;
+      default:
+        break;
+    }
   } else {
-    footer_config_text_ =
-        L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
+    switch (cur.low_latency_mode) {
+      case LowLatencyMode::kOn:
+        footer_config_text_ = (gpu_info_.valid && !gpu_info_.IsNvidia())
+                                  ? L"Low Latency: NVIDIA Reflex (requires NVIDIA GPU)"
+                                  : L"Low Latency: NVIDIA Reflex";
+        break;
+      case LowLatencyMode::kOnBoost:
+        footer_config_text_ = (gpu_info_.valid && !gpu_info_.IsNvidia())
+                                  ? L"Low Latency: NVIDIA Reflex + Boost (requires NVIDIA GPU)"
+                                  : L"Low Latency: NVIDIA Reflex + Boost";
+        break;
+      case LowLatencyMode::kAntiLag2:
+        footer_config_text_ = (gpu_info_.valid && !gpu_info_.IsAmd())
+                                  ? L"Low Latency: AMD Anti-Lag 2 (requires AMD GPU)"
+                                  : L"Low Latency: AMD Anti-Lag 2";
+        break;
+      case LowLatencyMode::kXell:
+        footer_config_text_ = (gpu_info_.valid && !gpu_info_.IsIntel())
+                                  ? L"Low Latency: Intel XeLL (requires Intel GPU)"
+                                  : L"Low Latency: Intel XeLL";
+        break;
+      default:
+        footer_config_text_ =
+            L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
+        break;
+    }
   }
   InvalidateRectLogical(kFooterPillX, kFooterPillY, kFooterPillW, kFooterPillH);
 }
@@ -1550,16 +1885,23 @@ void LauncherWindow::RefreshInteractiveControlStates() {
     }
   };
 
+  const bool upscaler_selected =
+      combo_upscaling_ && (GetComboSelection(combo_upscaling_, 0) != 0);
+
   set_enabled(edit_game_path_, !any_busy);
   set_enabled(btn_browse_iso_, !any_busy);
   set_enabled(btn_browse_folder_, !any_busy);
   set_enabled(combo_resolution_, !any_busy);
-  set_enabled(combo_aa_, !any_busy);
+  set_enabled(combo_upscaling_, !any_busy);
+  set_enabled(combo_upscaling_mode_, !any_busy && upscaler_selected);
+  // Gray out Anti-Aliasing whenever DLSS or RUBICON-SR upscaling is active.
+  set_enabled(combo_aa_, !any_busy && !upscaler_selected);
   set_enabled(combo_ao_, !any_busy);
   set_enabled(combo_shading_, !any_busy);
   set_enabled(combo_shadow_res_, !any_busy);
   set_enabled(combo_dof_, !any_busy);
   set_enabled(combo_aniso_, !any_busy);
+  set_enabled(combo_low_latency_, !any_busy);
   set_enabled(check_vsync_, !any_busy);
   set_enabled(check_pcss_, !any_busy);
   set_enabled(check_volfog_, !any_busy);
@@ -1731,7 +2073,67 @@ void LauncherWindow::OnPaint() {
 }
 
 void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
-  if (!dis || dis->CtlType != ODT_BUTTON) {
+  if (!dis) {
+    return;
+  }
+
+  if (dis->CtlType == ODT_COMBOBOX && dis->CtlID == kIdComboLowLatency) {
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    const int idx = static_cast<int>(dis->itemID);
+    const bool in_edit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+    const bool ctrl_disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool item_enabled =
+        (idx >= 0) && !ctrl_disabled && IsLowLatencyItemEnabled(idx);
+    const bool selected = (dis->itemState & ODS_SELECTED) != 0 && !in_edit && item_enabled;
+
+    if (in_edit) {
+      bool themed_bg = false;
+      if (HTHEME theme = OpenThemeData(dis->hwndItem, L"DarkMode_CFD::Combobox")) {
+        RECT bg_rc = rc;
+        InflateRect(&bg_rc, Scale(2), Scale(2));
+        if (SUCCEEDED(DrawThemeBackground(theme, hdc, CP_READONLY,
+                                          ctrl_disabled ? CBRO_DISABLED : CBRO_NORMAL, &bg_rc,
+                                          &rc))) {
+          themed_bg = true;
+        }
+        CloseThemeData(theme);
+      }
+      if (!themed_bg) {
+        HBRUSH b = CreateSolidBrush(ctrl_disabled ? kColorDisabledBg : RGB(0x28, 0x2C, 0x34));
+        FillRect(hdc, &rc, b);
+        DeleteObject(b);
+      }
+    } else if (selected) {
+      HBRUSH sel_b = CreateSolidBrush(RGB(0x2D, 0x3B, 0x4E));
+      FillRect(hdc, &rc, sel_b);
+      DeleteObject(sel_b);
+    } else {
+      FillRect(hdc, &rc, edit_brush_);
+    }
+
+    if (idx >= 0) {
+      const LRESULT text_len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, idx, 0);
+      if (text_len > 0 && text_len != CB_ERR) {
+        std::wstring text(static_cast<std::size_t>(text_len) + 1, L'\0');
+        SendMessageW(dis->hwndItem, CB_GETLBTEXT, idx, reinterpret_cast<LPARAM>(text.data()));
+        text.resize(static_cast<std::size_t>(text_len));
+
+        RECT text_rc = rc;
+        text_rc.left += Scale(4);
+        text_rc.right -= Scale(4);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, item_enabled ? kColorText : kColorDisabledText);
+        HGDIOBJ old_font = SelectObject(hdc, font_body_);
+        DrawTextW(hdc, text.c_str(), -1, &text_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(hdc, old_font);
+      }
+    }
+    return;
+  }
+
+  if (dis->CtlType != ODT_BUTTON) {
     return;
   }
 
@@ -1916,7 +2318,36 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
     RefreshValidation();
     return;
   }
-  if ((control_id == kIdComboResolution || control_id == kIdComboAa) &&
+  if (control_id == kIdComboUpscaling && notify_code == CBN_SELCHANGE) {
+    SyncUpscalingModeLabels();
+    RefreshInteractiveControlStates();
+    UpdateFooterSummary();
+    return;
+  }
+  if (control_id == kIdComboLowLatency && notify_code == CBN_SELCHANGE) {
+    const int sel = GetComboSelection(combo_low_latency_, 0);
+    if (!IsLowLatencyItemEnabled(sel)) {
+      int fallback = last_valid_low_latency_idx_;
+      const int step = (sel > last_valid_low_latency_idx_) ? 1 : -1;
+      for (int probe = sel + step; probe >= 0 && probe <= 4; probe += step) {
+        if (IsLowLatencyItemEnabled(probe)) {
+          fallback = probe;
+          break;
+        }
+      }
+      if (!IsLowLatencyItemEnabled(fallback)) {
+        fallback = 0;
+      }
+      last_valid_low_latency_idx_ = fallback;
+      SetComboSelection(combo_low_latency_, fallback);
+    } else {
+      last_valid_low_latency_idx_ = sel;
+    }
+    UpdateFooterSummary();
+    return;
+  }
+  if ((control_id == kIdComboResolution || control_id == kIdComboUpscalingMode ||
+       control_id == kIdComboAa) &&
       notify_code == CBN_SELCHANGE) {
     UpdateFooterSummary();
     return;

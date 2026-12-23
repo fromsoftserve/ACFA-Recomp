@@ -19,8 +19,8 @@ Both files are updated in-place, preserving all comments and unrelated keys.
 | Key | Type | Values | Description |
 |-----|------|--------|-------------|
 | `vsync` | bool | `true` \| `false` | Vertical sync toggle. |
-| `resolution_scale_x` | int | `1` \| `2` \| `3` \| `5` | Internal horizontal scale numerator. |
-| `resolution_scale_y` | int | `1` \| `2` \| `3` \| `5` | Internal vertical scale numerator. |
+| `resolution_scale_x` | int | `1..15` | Internal horizontal scale numerator (exact rational scale with `resolution_scale_x_denom`). |
+| `resolution_scale_y` | int | `1..15` | Internal vertical scale numerator (exact rational scale with `resolution_scale_y_denom`). |
 | `resolution_scale_x_denom` | int | `1` \| `2` \| `4` | Internal horizontal scale denominator (`1` default). |
 | `resolution_scale_y_denom` | int | `1` \| `2` \| `4` | Internal vertical scale denominator (`1` default). |
 | `anisotropic_override` | int | `0` \| `3` \| `4` \| `5` | ReXGlue `xenos::AnisoFilter` enum (`Range{-1, 5}`): **`0` = Off**, **`3` = 4x**, **`4` = 8x**, **`5` = 16x**. |
@@ -72,10 +72,34 @@ Written using `key=value` with no spaces around `=` to match `SaveF6Settings()` 
 | `[ssaa]` | `ssaa_base_res` | `0..5` | Saved base `ResolutionScale` ordinal used by launcher to reconstruct `(base, ssaa)` |
 | `[ssaa]` | `ssaa_calibrated_step` | `0..3` | Saved in-game GPU timestamp calibration (`0` = None, `1` = `1.25x`, `2` = `1.5x`, `3` = `2x`) |
 | `[ssaa]` | `ssaa_calibrated_gpu_p95_ms` | float | Measured P95 GPU frame time in ms at calibration time |
+| `[rubicon_aa]` | `rubicon_aa_enabled` | `0` \| `1` | `1` when `upscaler_backend=1` (RUBICON-SR), else `0` |
+| `[rubicon_sr]` | `rubicon_sr_mode` | `0` \| `1` \| `2` | `0` = Auto, `1` = Native Res (RUBICON-AA), `2` = Upscale to Display |
+| `[upscaling]` | `upscaler_backend` | `0..4` | `0` = Off, `1` = RUBICON-SR, `2` = NVIDIA DLSS, `3` = AMD FSR (4 / 3.1), `4` = Intel XeSS |
+| `[upscaling]` | `upscaler_mode` | `0..3` | `0` = Performance, `1` = Balanced, `2` = Quality, `3` = Native Res (DLAA / FSR Native AA / XeSS Native AA / RUBICON-AA) |
+| `[upscaling]` | `upscaler_base_res` | `0..5` | Saved target `ResolutionScale` ordinal used by launcher to reconstruct `(target, mode)` |
+| `[upscaling]` | `upscaler_target_w` | int | Explicit upscaler output width (`0` when Off) |
+| `[upscaling]` | `upscaler_target_h` | int | Explicit upscaler output height (`0` when Off) |
+| `[upscaling]` | `launcher_aa_mode` | `0..6` | Preserved Launcher `AaMode` restored when toggling Upscaling back to `Off` |
+| `[dlss]` | `dlss_preset` | int | DLSS model preset (`0` = Recommended auto K/M/L default, `5` = E CNN Fast, `10` = J, `11` = K, `12` = L, `13` = M, `1` = Driver Default) |
+| `[dlss]` | `dlss_auto_exposure` | `0` \| `1` | `1` = NGX auto-exposure enabled for pre-tonemap HDR DLAA (default `1`) |
+| `[dlss]` | `dlss_mip_bias_extra` | float | Extra mip LOD bias offset added to automatic DLSS mip bias (`-1.50..1.00`, default `0.0`) |
+| `[dlss]` | `dlss_jitter_sign_flip` | `0` \| `1` | Diagnostic jitter sign flip (default `0`) |
+| `[dlss]` | `dlss_mv_sign_flip` | `0` \| `1` | Diagnostic motion vector sign flip (default `0`) |
+| `[fsr]` | `fsr_auto_exposure` | `0` \| `1` | `1` = FidelityFX auto-exposure enabled for pre-tonemap HDR FSR Native AA (default `1`) |
+| `[fsr]` | `fsr_sharpness` | float | Optional FSR built-in RCAS sharpening (`0.0..1.0`, default `0.0`) |
+| `[fsr]` | `fsr_mip_bias_extra` | float | Extra mip LOD bias offset added to automatic FSR mip bias (`-1.50..1.00`, default `0.0`) |
+| `[xess]` | `xess_auto_exposure` | `0` \| `1` | `1` = XeSS auto-exposure enabled for pre-tonemap HDR XeSS Native AA (default `1`) |
+| `[xess]` | `xess_mip_bias_extra` | float | Extra mip LOD bias offset added to automatic XeSS mip bias (`-1.50..1.00`, default `0.0`) |
+| `[low_latency]` | `low_latency_mode` | `0..4` | Explicit Low Latency selection (`0` = Off, `1` = NVIDIA Reflex, `2` = NVIDIA Reflex + Boost, `3` = AMD Anti-Lag 2, `4` = Intel XeLL) |
+| `[low_latency]` | `low_latency_fps_limit` | `0` \| `30..240` | Shared Low Latency FPS cap (`0` = Unlimited; applied via Reflex Sleep, Anti-Lag 2 `maxFPS`, or XeLL) |
+| `[reflex]` | `reflex_mode` | `0` \| `1` \| `2` | Legacy mirror (`1`/`2` when Reflex is selected, else `0`) for backwards compatibility |
+| `[reflex]` | `reflex_fps_limit` | `0` \| `30..240` | Legacy mirror synced with `low_latency_fps_limit` for backwards compatibility |
+| `[reflex]` | `reflex_markers_enabled` | `0` \| `1` | `1` = Emit PCL Simulation/RenderSubmit/Present latency markers (NVIDIA Reflex, default `1`) |
 | `[ggx]` | `ggx_enabled` | `0` \| `1` | `0` = Original (Unnormalized Phong), `1` = GGX Diffuse/Specular |
 
-### Anti-Aliasing Precedence on Load
-1. If `ssaa_mode` is `1..4` in `acfa_f6_settings.ini` → **SSAA** (`kSsaa125x` / `kSsaa150x` / `kSsaa200x` / `kSsaaAuto`), restoring `resolution_scale` from `ssaa_base_res` when present
-2. Else if `smaa_enabled=1` in `acfa_f6_settings.ini` → **SMAA** (`kSmaa`)
-3. Else if `[gpu.xenos].swap_post_effect` is `"fxaa"` or `"fxaa_extreme"` → **FXAA** (`kFxaa`)
-4. Else → **Original MSAA** (`kMsaaOriginal`)
+### Anti-Aliasing & Upscaling Precedence on Load
+1. When `upscaler_backend` is `1` (RUBICON-SR), `2` (NVIDIA DLSS), `3` (AMD FSR), or `4` (Intel XeSS), standard AA runtime flags (`disable_2x_msaa=true`, `swap_post_effect="none"`, `ssaa_mode=0`, `smaa_enabled=0`) are disabled in `acfa.toml`/INI while the user's preferred AA mode is preserved in `launcher_aa_mode`.
+2. Otherwise (`upscaler_backend=0`): if `ssaa_mode` is `1..4` -> **SSAA** (`kSsaa125x` / `kSsaa150x` / `kSsaa200x` / `kSsaaAuto`), restoring `resolution_scale` from `ssaa_base_res` when present
+3. Else if `smaa_enabled=1` -> **SMAA** (`kSmaa`)
+4. Else if `[gpu.xenos].swap_post_effect` is `"fxaa"` or `"fxaa_extreme"` -> **FXAA** (`kFxaa`)
+5. Else -> **Original MSAA** (`kMsaaOriginal`)

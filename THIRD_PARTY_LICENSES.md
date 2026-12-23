@@ -1,6 +1,6 @@
 # Third-Party Licenses & Notices
 
-This project (`ACFA-Recomp`) is licensed under the **BSD 3-Clause License** (see [LICENSE](LICENSE)). The release distribution also includes runtime libraries, tools, shader implementations, and data derived from third-party open-source projects, each governed by its own license listed below.
+This project (`ACFA-Recomp`) is licensed under the **BSD 3-Clause License** (see [LICENSE](LICENSE)). The release distribution also includes runtime libraries, tools, shader implementations, and data derived from third-party open-source and redistributable components, each governed by its own license listed below.
 
 > **Legal Disclaimer:** No copyrighted *Armored Core: For Answer* game files, disc images, executables (`default.xex`), audio, movies, textures, models, or official promotional artwork are included in this repository or its releases. Users must supply their own legally obtained Xbox 360 copy of the game. *Armored Core: For Answer* is a trademark and copyrighted work of FromSoftware, Inc. / Bandai Namco Entertainment (or respective regional publishers).
 
@@ -20,6 +20,10 @@ This project (`ACFA-Recomp`) is licensed under the **BSD 3-Clause License** (see
 | **SDL3** | libsdl-org/SDL (via ReXGlue SDK) | `Zlib` | Dynamic library (`SDL3.dll`) | [licenses/SDL3/LICENSE.txt](licenses/SDL3/LICENSE.txt) |
 | **SDL_GameControllerDB** | [mdqinc/SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB) | `Zlib` | `gamecontrollerdb.txt` | [licenses/SDL_GameControllerDB/LICENSE](licenses/SDL_GameControllerDB/LICENSE) |
 | **SMAA** (Enhanced Subpixel Morphological AA v2.8) | iryoku / Jorge Jimenez et al. (2013) | `MIT` | D3D12 compute shader & LUTs | [licenses/smaa/LICENSE.txt](licenses/smaa/LICENSE.txt) |
+| **NVIDIA Streamline SDK** (DLSS Super Resolution / DLAA / Reflex / PCL) | [NVIDIAGameWorks/Streamline](https://github.com/NVIDIAGameWorks/Streamline) `v2.14.16` | `MIT` (SDK) / NVIDIA DLSS SDK Redistributable (`nvngx_dlss.dll`) | Dynamically loaded (`streamline/*.dll`, zero static link) | [licenses/streamline/LICENSE.txt](licenses/streamline/LICENSE.txt), [licenses/nvidia-dlss/LICENSE.txt](licenses/nvidia-dlss/LICENSE.txt) |
+| **AMD FidelityFX SDK** (FSR 4 / FSR 3.1 Super Resolution & Native AA) | [GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) `v2.4.0` | `MIT` | Dynamically loaded (`fidelityfx/*.dll`, zero static link) | [licenses/fidelityfx/LICENSE.txt](licenses/fidelityfx/LICENSE.txt) |
+| **AMD Radeon Anti-Lag 2 SDK** (DX12 Low Latency) | [GPUOpen-LibrariesAndSDKs/AntiLag2-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK) `2.0` | `MIT` | Header-only (`ffx_antilag2_dx12.h`; queries AMD driver `amdxc64.dll` dynamically) | [licenses/antilag2/LICENSE.txt](licenses/antilag2/LICENSE.txt) |
+| **Intel XeSS SDK** (XeSS Super Resolution / Native AA & XeLL Low Latency) | [intel/xess](https://github.com/intel/xess) `v3.0.2` | Intel Simplified Software License (Oct 2022) | Dynamically loaded (`xess/libxess.dll`, `xess/libxell.dll`, zero static link) | [licenses/xess/LICENSE.txt](licenses/xess/LICENSE.txt) |
 | **Dear ImGui** | ocornut/imgui (via ReXGlue SDK) | `MIT` | F6 in-game overlay | [licenses/imgui/LICENSE.txt](licenses/imgui/LICENSE.txt) |
 | **CLI11** | CLIUtils/CLI11 (via ReXGlue SDK) | `BSD-3-Clause` | CLI parsing (`rexglue.exe`) | [licenses/cli11/LICENSE](licenses/cli11/LICENSE) |
 | **dxbc / DXC** | ReXGlue SDK / Microsoft DXC headers | See file | Shader translation | [licenses/dxbc/LICENSE](licenses/dxbc/LICENSE), [licenses/dxc/LICENSE.TXT](licenses/dxc/LICENSE.TXT) |

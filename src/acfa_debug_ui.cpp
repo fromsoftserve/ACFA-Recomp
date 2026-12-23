@@ -63,6 +63,10 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "23: G-Buffer True Bumped Normal",
     "24: Synth Normal Class (Green=Native, Cyan=Synth)",
     "25: Planar Water Reflection",
+    "26: Upscaler Split Wipe (Raw | Upscaler)",
+    "27: Temporal Reproj Error (8x Jitter/MV)",
+    "28: Upscaler Inputs Quad (Color/Depth/MV/Aux)",
+    "29: Subpixel MVs High-Gain (x40 Drift Check)",
 };
 
 constexpr std::array<const char*, 4> kSmaaPresetNames = {
@@ -169,15 +173,21 @@ bool ParseAndStoreFloat(const std::string& val_str, float min_val, float max_val
 bool ParseAndStoreUint(const std::string& val_str, uint32_t min_val, uint32_t max_val,
                        std::atomic<uint32_t>& dst) {
   try {
-    const unsigned long v = std::stoul(val_str);
-    const uint32_t clamped =
-        std::clamp(static_cast<uint32_t>(v), min_val, max_val);
+    const long long v = std::stoll(val_str);
+    if (v < 0) {
+      return false;
+    }
+    const uint32_t clamped = static_cast<uint32_t>(
+        std::clamp<long long>(v, static_cast<long long>(min_val), static_cast<long long>(max_val)));
     dst.store(clamped, std::memory_order_relaxed);
     return true;
   } catch (...) {
     return false;
   }
 }
+
+std::atomic<int> g_preserved_launcher_aa_mode{-1};
+std::atomic<int> g_preserved_shadow_resolution_scale{-1};
 
 bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
   const auto path = GetF6SettingsPath();
@@ -284,6 +294,10 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << '\n';
   out << "shadow_pcss_blocker_bias="
       << bridge.shadow_pcss_blocker_bias.load(std::memory_order_relaxed) << '\n';
+  if (const int srs = g_preserved_shadow_resolution_scale.load(std::memory_order_relaxed);
+      srs == 1 || srs == 2) {
+    out << "shadow_resolution_scale=" << srs << '\n';
+  }
 
   out << "\n[motion_blur]\n";
   out << "disable_motion_blur=" << bridge.disable_motion_blur.load(std::memory_order_relaxed)
@@ -362,6 +376,49 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "rubicon_sr_dynamic_mv=" << bridge.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed)
       << '\n';
   out << "rubicon_sr_mip_bias=" << bridge.rubicon_sr_mip_bias.load(std::memory_order_relaxed)
+      << '\n';
+
+  out << "\n[upscaling]\n";
+  out << "upscaler_backend=" << bridge.upscaler_backend.load(std::memory_order_relaxed) << '\n';
+  out << "upscaler_mode=" << bridge.upscaler_mode.load(std::memory_order_relaxed) << '\n';
+  out << "upscaler_base_res=" << bridge.upscaler_base_res.load(std::memory_order_relaxed) << '\n';
+  out << "upscaler_target_w=" << bridge.upscaler_target_w.load(std::memory_order_relaxed) << '\n';
+  out << "upscaler_target_h=" << bridge.upscaler_target_h.load(std::memory_order_relaxed) << '\n';
+  if (const int laa = g_preserved_launcher_aa_mode.load(std::memory_order_relaxed);
+      laa >= 0 && laa <= 6) {
+    out << "launcher_aa_mode=" << laa << '\n';
+  }
+
+  out << "\n[dlss]\n";
+  out << "dlss_preset=" << bridge.dlss_preset.load(std::memory_order_relaxed) << '\n';
+  out << "dlss_auto_exposure=" << bridge.dlss_auto_exposure.load(std::memory_order_relaxed) << '\n';
+  out << "dlss_mip_bias_extra=" << bridge.dlss_mip_bias_extra.load(std::memory_order_relaxed)
+      << '\n';
+  out << "dlss_jitter_sign_flip=" << bridge.dlss_jitter_sign_flip.load(std::memory_order_relaxed)
+      << '\n';
+  out << "dlss_mv_sign_flip=" << bridge.dlss_mv_sign_flip.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[fsr]\n";
+  out << "fsr_auto_exposure=" << bridge.fsr_auto_exposure.load(std::memory_order_relaxed) << '\n';
+  out << "fsr_sharpness=" << bridge.fsr_sharpness.load(std::memory_order_relaxed) << '\n';
+  out << "fsr_mip_bias_extra=" << bridge.fsr_mip_bias_extra.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[xess]\n";
+  out << "xess_auto_exposure=" << bridge.xess_auto_exposure.load(std::memory_order_relaxed) << '\n';
+  out << "xess_mip_bias_extra=" << bridge.xess_mip_bias_extra.load(std::memory_order_relaxed)
+      << '\n';
+
+  const uint32_t ll_mode_save = bridge.low_latency_mode.load(std::memory_order_relaxed);
+  out << "\n[low_latency]\n";
+  out << "low_latency_mode=" << ll_mode_save << '\n';
+  out << "low_latency_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
+      << '\n';
+
+  out << "\n[reflex]\n";
+  out << "reflex_mode=" << (ll_mode_save <= 2u ? ll_mode_save : 0u) << '\n';
+  out << "reflex_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
+      << '\n';
+  out << "reflex_markers_enabled=" << bridge.reflex_markers_enabled.load(std::memory_order_relaxed)
       << '\n';
 
   out << "\n[volumetric_fog]\n";
@@ -504,6 +561,9 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
   bool saw_shadow_filter_mode = false;
   bool saw_shadow_pcss_enabled = false;
   bool saw_shadow_c0_bias_version = false;
+  bool saw_upscaler_backend = false;
+  bool saw_low_latency_mode = false;
+  bool saw_low_latency_fps = false;
   std::string line;
   while (std::getline(in, line)) {
     const std::string trimmed = Trim(line);
@@ -621,6 +681,14 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreFloat(val, 0.0005f, 0.0150f, bridge.shadow_pcss_max_radius);
     } else if (key == "shadow_pcss_blocker_bias") {
       ParseAndStoreFloat(val, 0.0000f, 0.0050f, bridge.shadow_pcss_blocker_bias);
+    } else if (key == "shadow_resolution_scale") {
+      try {
+        const int v = std::stoi(val);
+        if (v == 1 || v == 2) {
+          g_preserved_shadow_resolution_scale.store(v, std::memory_order_relaxed);
+        }
+      } catch (...) {
+      }
     }
     // [motion_blur]
     else if (key == "disable_motion_blur") {
@@ -719,6 +787,74 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.rubicon_sr_dynamic_mv);
     } else if (key == "rubicon_sr_mip_bias") {
       ParseAndStoreFloat(val, -1.00f, 0.50f, bridge.rubicon_sr_mip_bias);
+    }
+    // [upscaling]
+    else if (key == "upscaler_backend") {
+      if (ParseAndStoreUint(val, 0u, 4u, bridge.upscaler_backend)) {
+        saw_upscaler_backend = true;
+      }
+    } else if (key == "upscaler_mode") {
+      ParseAndStoreUint(val, 0u, 3u, bridge.upscaler_mode);
+    } else if (key == "upscaler_base_res") {
+      ParseAndStoreUint(val, 0u, 5u, bridge.upscaler_base_res);
+    } else if (key == "upscaler_target_w") {
+      ParseAndStoreUint(val, 0u, 16384u, bridge.upscaler_target_w);
+    } else if (key == "upscaler_target_h") {
+      ParseAndStoreUint(val, 0u, 16384u, bridge.upscaler_target_h);
+    } else if (key == "launcher_aa_mode") {
+      try {
+        const int v = std::stoi(val);
+        if (v >= 0 && v <= 6) {
+          g_preserved_launcher_aa_mode.store(v, std::memory_order_relaxed);
+        }
+      } catch (...) {
+      }
+    }
+    // [dlss]
+    else if (key == "dlss_preset") {
+      ParseAndStoreUint(val, 0u, 15u, bridge.dlss_preset);
+    } else if (key == "dlss_auto_exposure") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.dlss_auto_exposure);
+    } else if (key == "dlss_mip_bias_extra") {
+      ParseAndStoreFloat(val, -1.50f, 1.00f, bridge.dlss_mip_bias_extra);
+    } else if (key == "dlss_jitter_sign_flip") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.dlss_jitter_sign_flip);
+    } else if (key == "dlss_mv_sign_flip") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.dlss_mv_sign_flip);
+    }
+    // [fsr]
+    else if (key == "fsr_auto_exposure") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.fsr_auto_exposure);
+    } else if (key == "fsr_sharpness") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.fsr_sharpness);
+    } else if (key == "fsr_mip_bias_extra") {
+      ParseAndStoreFloat(val, -1.50f, 1.00f, bridge.fsr_mip_bias_extra);
+    }
+    // [xess]
+    else if (key == "xess_auto_exposure") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.xess_auto_exposure);
+    } else if (key == "xess_mip_bias_extra") {
+      ParseAndStoreFloat(val, -1.50f, 1.00f, bridge.xess_mip_bias_extra);
+    }
+    // [low_latency] & legacy [reflex]
+    else if (key == "low_latency_mode") {
+      if (ParseAndStoreUint(val, 0u, 4u, bridge.low_latency_mode)) {
+        saw_low_latency_mode = true;
+      }
+    } else if (key == "low_latency_fps_limit") {
+      if (ParseAndStoreUint(val, 0u, 240u, bridge.low_latency_fps_limit)) {
+        saw_low_latency_fps = true;
+      }
+    } else if (key == "reflex_mode") {
+      if (!saw_low_latency_mode) {
+        ParseAndStoreUint(val, 0u, 2u, bridge.low_latency_mode);
+      }
+    } else if (key == "reflex_fps_limit") {
+      if (!saw_low_latency_fps) {
+        ParseAndStoreUint(val, 0u, 240u, bridge.low_latency_fps_limit);
+      }
+    } else if (key == "reflex_markers_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.reflex_markers_enabled);
     }
     // [ssaa]
     else if (key == "ssaa_filter") {
@@ -897,6 +1033,9 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       bridge.shadow_c0_bias_scale.load(std::memory_order_relaxed) <= 0.001f) {
     bridge.shadow_c0_bias_scale.store(1.0f, std::memory_order_relaxed);
   }
+  if (!saw_upscaler_backend && bridge.rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
+    bridge.upscaler_backend.store(1u, std::memory_order_relaxed);
+  }
   if (bridge.gtao_enabled.load(std::memory_order_relaxed) == 0u) {
     bridge.gi_enabled.store(0u, std::memory_order_relaxed);
   }
@@ -1056,9 +1195,12 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                            std::memory_order_relaxed);
   bridge.ssaa_sharpness.store(defaults.ssaa_sharpness.load(std::memory_order_relaxed),
                               std::memory_order_relaxed);
-  // [smaa]
-  bridge.smaa_enabled.store(defaults.smaa_enabled.load(std::memory_order_relaxed),
-                            std::memory_order_relaxed);
+  // [smaa] (keep disabled if an upscaler is active so SMAA never stacks on top of RUBICON-SR/DLSS)
+  const uint32_t cur_upscaler_be = bridge.upscaler_backend.load(std::memory_order_relaxed);
+  const uint32_t cur_upscaler_mode = bridge.upscaler_mode.load(std::memory_order_relaxed);
+  bridge.smaa_enabled.store(
+      cur_upscaler_be != 0u ? 0u : defaults.smaa_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
   bridge.smaa_preset.store(defaults.smaa_preset.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
   bridge.smaa_threshold.store(defaults.smaa_threshold.load(std::memory_order_relaxed),
@@ -1080,9 +1222,8 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                std::memory_order_relaxed);
   bridge.smaa_pred_strength.store(defaults.smaa_pred_strength.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
-  // [rubicon_aa]
-  bridge.rubicon_aa_enabled.store(defaults.rubicon_aa_enabled.load(std::memory_order_relaxed),
-                                  std::memory_order_relaxed);
+  // [rubicon_aa] (keep synced with active upscaler_backend)
+  bridge.rubicon_aa_enabled.store(cur_upscaler_be == 1u ? 1u : 0u, std::memory_order_relaxed);
   bridge.rubicon_aa_jitter_enabled.store(
       defaults.rubicon_aa_jitter_enabled.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
@@ -1094,13 +1235,41 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
       defaults.rubicon_aa_clamp_gamma.load(std::memory_order_relaxed), std::memory_order_relaxed);
   bridge.rubicon_aa_vfx_reactive.store(
       defaults.rubicon_aa_vfx_reactive.load(std::memory_order_relaxed), std::memory_order_relaxed);
-  // [rubicon_sr]
-  bridge.rubicon_sr_mode.store(defaults.rubicon_sr_mode.load(std::memory_order_relaxed),
-                               std::memory_order_relaxed);
+  // [rubicon_sr] (keep synced with active upscaler_backend / upscaler_mode)
+  bridge.rubicon_sr_mode.store(
+      (cur_upscaler_be == 1u && cur_upscaler_mode == 3u) ? 1u : 0u, std::memory_order_relaxed);
   bridge.rubicon_sr_dynamic_mv.store(defaults.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
   bridge.rubicon_sr_mip_bias.store(defaults.rubicon_sr_mip_bias.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
+  // [dlss] (keep launcher upscaler_backend/mode/base_res/target intact)
+  bridge.dlss_preset.store(defaults.dlss_preset.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.dlss_auto_exposure.store(defaults.dlss_auto_exposure.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.dlss_mip_bias_extra.store(defaults.dlss_mip_bias_extra.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.dlss_jitter_sign_flip.store(defaults.dlss_jitter_sign_flip.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.dlss_mv_sign_flip.store(defaults.dlss_mv_sign_flip.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  // [fsr]
+  bridge.fsr_auto_exposure.store(defaults.fsr_auto_exposure.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.fsr_sharpness.store(defaults.fsr_sharpness.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.fsr_mip_bias_extra.store(defaults.fsr_mip_bias_extra.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  // [xess]
+  bridge.xess_auto_exposure.store(defaults.xess_auto_exposure.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.xess_mip_bias_extra.store(defaults.xess_mip_bias_extra.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  // [low_latency] & [reflex]
+  bridge.low_latency_fps_limit.store(
+      defaults.low_latency_fps_limit.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.reflex_markers_enabled.store(
+      defaults.reflex_markers_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
   // [volumetric_fog]
   bridge.volfog_enabled.store(defaults.volfog_enabled.load(std::memory_order_relaxed),
                               std::memory_order_relaxed);
@@ -1583,10 +1752,536 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         ImGui::EndTabItem();
       }
 
-      // ==================== AA ====================
-      if (ImGui::BeginTabItem("AA")) {
-        if (ImGui::CollapsingHeader("Supersampling (SSAA) & GPU Headroom",
+      // ==================== AA & UPSCALING ====================
+      if (ImGui::BeginTabItem("AA & Upscaling")) {
+        if (ImGui::CollapsingHeader("Upscaling (DLSS / FSR / XeSS / RUBICON-SR)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("dlss_upscaler");
+          uint32_t raw_backend = bridge->upscaler_backend.load(std::memory_order_relaxed);
+          if (raw_backend == 0u &&
+              bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
+            raw_backend = 1u;
+          }
+          int backend_idx = std::clamp(static_cast<int>(raw_backend), 0, 4);
+          static constexpr const char* kUpscalerBackends[] = {
+              "Off (Use Standard AA)",
+              "RUBICON-SR (Temporal)",
+              "NVIDIA DLSS (SR / DLAA)",
+              "AMD FSR (4 / 3.1)",
+              "Intel XeSS (XMX / DP4a)",
+          };
+          if (ImGui::Combo("Upscaling", &backend_idx, kUpscalerBackends, 5)) {
+            bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
+                                           std::memory_order_relaxed);
+            bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u, std::memory_order_relaxed);
+            if (backend_idx == 1) {
+              const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
+              bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (backend_idx != 0) {
+              bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
+            }
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Select temporal upscaler/AA backend (live-switchable in-game).\n"
+                "Switching to Off restores native internal resolution; use Launcher to permanently\n"
+                "change acfa.toml startup resolution or re-enable standard AA.");
+          }
+
+          int up_mode = std::clamp(
+              static_cast<int>(bridge->upscaler_mode.load(std::memory_order_relaxed)), 0, 3);
+          const char* native_label = "Native Res (DLAA)";
+          if (backend_idx == 1) {
+            native_label = "Native Res (RUBICON-AA)";
+          } else if (backend_idx == 3) {
+            native_label = "Native Res (FSR Native AA)";
+          } else if (backend_idx == 4) {
+            native_label = "Native Res (XeSS Native AA)";
+          }
+          const char* up_modes[4] = {
+              "Performance",
+              "Balanced",
+              "Quality",
+              native_label,
+          };
+          ImGui::BeginDisabled(backend_idx == 0);
+          if (ImGui::Combo("Upscaling Mode", &up_mode, up_modes, 4)) {
+            bridge->upscaler_mode.store(static_cast<uint32_t>(up_mode), std::memory_order_relaxed);
+            if (backend_idx == 1) {
+              bridge->rubicon_sr_mode.store(up_mode == 3 ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Switches internal render resolution live between frames:\n"
+                "Native Res runs 1:1 pre-tonemap HDR (DLAA / FSR Native AA / XeSS Native AA / RUBICON-AA);\n"
+                "Quality / Balanced / Performance render lower internally and upscale to target resolution.");
+          }
+          {
+            const uint32_t cur_int_w = bridge->perf_internal_w.load(std::memory_order_relaxed);
+            const uint32_t cur_int_h = bridge->perf_internal_h.load(std::memory_order_relaxed);
+            const uint32_t cur_tgt_w = bridge->upscaler_target_w.load(std::memory_order_relaxed);
+            const uint32_t cur_tgt_h = bridge->upscaler_target_h.load(std::memory_order_relaxed);
+            if (backend_idx != 0 && cur_int_w > 0u && cur_int_h > 0u) {
+              if (up_mode != 3 && cur_tgt_w > cur_int_w + 16u && cur_tgt_h > cur_int_h + 16u) {
+                ImGui::TextDisabled(
+                    "Internal -> Output: %ux%u -> %ux%u (%.0f%%)", cur_int_w, cur_int_h, cur_tgt_w,
+                    cur_tgt_h,
+                    100.0 * static_cast<double>(cur_int_w) / static_cast<double>(cur_tgt_w));
+              } else {
+                ImGui::TextDisabled("Internal Resolution: %ux%u (100%% Native)", cur_int_w,
+                                    cur_int_h);
+              }
+            }
+          }
+          ImGui::EndDisabled();
+
+          const bool sl_loaded = bridge->dlss_interposer_loaded.load(std::memory_order_relaxed) != 0;
+          const bool dlss_sup = bridge->dlss_supported.load(std::memory_order_relaxed) != 0;
+          const uint32_t msaa_now = bridge->perf_msaa_samples.load(std::memory_order_relaxed);
+          if (backend_idx != 0 && msaa_now > 1u) {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                "Warning: %ux MSAA active; disable MSAA via Launcher for best temporal quality.",
+                msaa_now);
+          }
+
+          // DLSS Preset selector (maps discrete sl::DLSSPreset values)
+          static constexpr uint32_t kDlssPresetValues[] = {0u, 5u, 11u, 13u, 12u, 10u, 1u};
+          static constexpr const char* kDlssPresetNames[] = {
+              "Recommended (Auto: K DLAA/Qual, M Perf)",
+              "Preset E (CNN Fast — Lowest GPU Cost)",
+              "Preset K (Transformer — Sharp & Fast)",
+              "Preset M (DLSS 4.5 Transformer — Heavy)",
+              "Preset L (Transformer — UltraPerf)",
+              "Preset J (Transformer)",
+              "Driver Default",
+          };
+          const uint32_t cur_preset = bridge->dlss_preset.load(std::memory_order_relaxed);
+          int preset_idx = 0;
+          for (int i = 0; i < 7; ++i) {
+            if (kDlssPresetValues[i] == cur_preset) {
+              preset_idx = i;
+              break;
+            }
+          }
+          ImGui::BeginDisabled(backend_idx != 2 || !dlss_sup);
+          if (ImGui::Combo("DLSS Preset", &preset_idx, kDlssPresetNames, 7)) {
+            bridge->dlss_preset.store(kDlssPresetValues[preset_idx], std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Select NVIDIA NGX DLSS model preset (live-switchable).");
+          }
+
+          bool auto_exp = bridge->dlss_auto_exposure.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("DLSS Auto-Exposure (HDR DLAA)", &auto_exp)) {
+            bridge->dlss_auto_exposure.store(auto_exp ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Enables NGX auto-exposure for pre-tonemap linear HDR Native Res (DLAA).\n"
+                "Ignored during post-tonemap LDR Super Resolution upscaling.");
+          }
+          SliderFloatWithRevert("DLSS Extra Mip LOD Bias", bridge->dlss_mip_bias_extra,
+                                defs.dlss_mip_bias_extra.load(std::memory_order_relaxed), -1.50f,
+                                1.00f, "%+.2f", 0,
+                                "Offset added to automatic -log2(scale) - 1.0 DLSS mip bias (also applies in DLAA)");
+          ImGui::EndDisabled();
+
+          // AMD FSR (4 / 3.1) controls
+          const bool fsr_loaded = bridge->fsr_loader_loaded.load(std::memory_order_relaxed) != 0;
+          const bool fsr_sup = bridge->fsr_supported.load(std::memory_order_relaxed) != 0;
+          ImGui::BeginDisabled(backend_idx != 3 || !fsr_sup);
+          bool fsr_auto_exp = bridge->fsr_auto_exposure.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("FSR Auto-Exposure (HDR Native AA)", &fsr_auto_exp)) {
+            bridge->fsr_auto_exposure.store(fsr_auto_exp ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Enables FidelityFX auto-exposure for pre-tonemap linear HDR FSR Native AA.\n"
+                "Ignored during post-tonemap LDR Super Resolution upscaling.");
+          }
+          SliderFloatWithRevert("FSR Built-in RCAS Sharpness", bridge->fsr_sharpness,
+                                defs.fsr_sharpness.load(std::memory_order_relaxed), 0.0f, 1.0f,
+                                "%.2f", 0,
+                                "Optional FidelityFX RCAS sharpening inside FSR (0.00 = use AC:FA post sharpen)");
+          SliderFloatWithRevert("FSR Extra Mip LOD Bias", bridge->fsr_mip_bias_extra,
+                                defs.fsr_mip_bias_extra.load(std::memory_order_relaxed), -1.50f,
+                                1.00f, "%+.2f", 0,
+                                "Offset added to automatic -log2(scale) - 1.0 FSR mip bias");
+          ImGui::EndDisabled();
+
+          // Intel XeSS controls
+          const bool xess_loaded = bridge->xess_loader_loaded.load(std::memory_order_relaxed) != 0;
+          const bool xess_sup = bridge->xess_supported.load(std::memory_order_relaxed) != 0;
+          ImGui::BeginDisabled(backend_idx != 4 || !xess_sup);
+          bool xess_auto_exp = bridge->xess_auto_exposure.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("XeSS Auto-Exposure (HDR Native AA)", &xess_auto_exp)) {
+            bridge->xess_auto_exposure.store(xess_auto_exp ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "Enables XeSS auto-exposure for pre-tonemap linear HDR XeSS Native AA.\n"
+                "Ignored during post-tonemap LDR Super Resolution upscaling.");
+          }
+          SliderFloatWithRevert("XeSS Extra Mip LOD Bias", bridge->xess_mip_bias_extra,
+                                defs.xess_mip_bias_extra.load(std::memory_order_relaxed), -1.50f,
+                                1.00f, "%+.2f", 0,
+                                "Offset added to automatic -log2(scale) Intel XeSS mip bias");
+          ImGui::EndDisabled();
+
+          ImGui::BeginDisabled((backend_idx != 2 || !dlss_sup) && (backend_idx != 3 || !fsr_sup) &&
+                               (backend_idx != 4 || !xess_sup));
+          if (ImGui::TreeNode("Upscaler Diagnostics (Sign Calibration)")) {
+            bool j_flip = bridge->dlss_jitter_sign_flip.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("Flip Jitter Sign", &j_flip)) {
+              bridge->dlss_jitter_sign_flip.store(j_flip ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool mv_flip = bridge->dlss_mv_sign_flip.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("Flip Motion Vector Sign", &mv_flip)) {
+              bridge->dlss_mv_sign_flip.store(mv_flip ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::TreePop();
+          }
+          ImGui::EndDisabled();
+
+          const bool dlss_act = bridge->dlss_active_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool dlss_dlaa = bridge->dlss_is_dlaa.load(std::memory_order_relaxed) != 0;
+          const uint32_t in_w = bridge->dlss_in_width.load(std::memory_order_relaxed);
+          const uint32_t in_h = bridge->dlss_in_height.load(std::memory_order_relaxed);
+          const uint32_t out_w = bridge->dlss_out_width.load(std::memory_order_relaxed);
+          const uint32_t out_h = bridge->dlss_out_height.load(std::memory_order_relaxed);
+          const uint64_t vram_b = bridge->dlss_vram_bytes.load(std::memory_order_relaxed);
+          const uint32_t sl_maj = bridge->dlss_sl_ver_major.load(std::memory_order_relaxed);
+          const uint32_t sl_min = bridge->dlss_sl_ver_minor.load(std::memory_order_relaxed);
+          const uint32_t sl_pat = bridge->dlss_sl_ver_patch.load(std::memory_order_relaxed);
+          const uint32_t ngx_maj = bridge->dlss_ngx_ver_major.load(std::memory_order_relaxed);
+          const uint32_t ngx_min = bridge->dlss_ngx_ver_minor.load(std::memory_order_relaxed);
+          const uint32_t ngx_pat = bridge->dlss_ngx_ver_patch.load(std::memory_order_relaxed);
+          const int32_t last_res = bridge->dlss_last_result.load(std::memory_order_relaxed);
+          const uint64_t evals = bridge->dlss_eval_count.load(std::memory_order_relaxed);
+          const uint32_t fallbacks = bridge->dlss_fallback_count.load(std::memory_order_relaxed);
+          const bool sc_upgraded =
+              bridge->dlss_swapchain_upgraded.load(std::memory_order_relaxed) != 0;
+          const float dlss_ms = bridge->perf_pass_avg_ms[static_cast<size_t>(
+                                    rex::gpu::AcfaPerfPass::kFxDlss)]
+                                    .load(std::memory_order_relaxed);
+          const float prep_ms = bridge->perf_pass_avg_ms[static_cast<size_t>(
+                                    rex::gpu::AcfaPerfPass::kFxRubiconSrAa)]
+                                    .load(std::memory_order_relaxed);
+          const uint32_t jit_ok = bridge->jitter_applied_draws.load(std::memory_order_relaxed);
+          const uint32_t jit_skip =
+              bridge->jitter_skipped_depth_draws.load(std::memory_order_relaxed);
+          const uint64_t jit_skip_vs =
+              bridge->jitter_top_skipped_vs_hash.load(std::memory_order_relaxed);
+
+          if (dlss_act) {
+            if (dlss_dlaa) {
+              ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                                 "DLSS Active: Native Res (DLAA) %ux%u | %.2f ms (Prep %.2f ms) | "
+                                 "VRAM: %.1f MB",
+                                 in_w, in_h, dlss_ms, prep_ms,
+                                 static_cast<double>(vram_b) / (1024.0 * 1024.0));
+            } else {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "DLSS Active: %ux%u -> %ux%u | %.2f ms (Prep %.2f ms) | VRAM: %.1f MB", in_w,
+                  in_h, out_w, out_h, dlss_ms, prep_ms,
+                  static_cast<double>(vram_b) / (1024.0 * 1024.0));
+            }
+            ImGui::TextDisabled(
+                "SL %u.%u.%u | NGX %u.%u.%u | ProxySC: %s | Evals: %llu | Fallbacks: %u", sl_maj,
+                sl_min, sl_pat, ngx_maj, ngx_min, ngx_pat, sc_upgraded ? "OK" : "OFF",
+                static_cast<unsigned long long>(evals), fallbacks);
+          } else if (dlss_sup) {
+            ImGui::TextDisabled("DLSS Ready (Idle) | SL %u.%u.%u | NGX %u.%u.%u | ProxySC: %s",
+                                sl_maj, sl_min, sl_pat, ngx_maj, ngx_min, ngx_pat,
+                                sc_upgraded ? "OK" : "OFF");
+          } else if (sl_loaded) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                               "DLSS Unavailable on this GPU/Driver (sl::Result=%d)", last_res);
+          } else {
+            ImGui::TextDisabled("DLSS Unavailable (NVIDIA RTX GPU + Streamline DLLs required)");
+          }
+
+          const bool fsr_act = bridge->fsr_active_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool fsr_naa = bridge->fsr_is_native_aa.load(std::memory_order_relaxed) != 0;
+          const bool fsr_is4 = bridge->fsr_is_fsr4.load(std::memory_order_relaxed) != 0;
+          const uint32_t fsr_maj = bridge->fsr_ver_major.load(std::memory_order_relaxed);
+          const uint32_t fsr_min = bridge->fsr_ver_minor.load(std::memory_order_relaxed);
+          const uint32_t fsr_pat = bridge->fsr_ver_patch.load(std::memory_order_relaxed);
+          const uint32_t fsr_iw = bridge->fsr_in_width.load(std::memory_order_relaxed);
+          const uint32_t fsr_ih = bridge->fsr_in_height.load(std::memory_order_relaxed);
+          const uint32_t fsr_ow = bridge->fsr_out_width.load(std::memory_order_relaxed);
+          const uint32_t fsr_oh = bridge->fsr_out_height.load(std::memory_order_relaxed);
+          const uint64_t fsr_vram = bridge->fsr_vram_bytes.load(std::memory_order_relaxed);
+          const int32_t fsr_rc = bridge->fsr_last_result.load(std::memory_order_relaxed);
+          const uint64_t fsr_evals = bridge->fsr_eval_count.load(std::memory_order_relaxed);
+          const uint32_t fsr_fb = bridge->fsr_fallback_count.load(std::memory_order_relaxed);
+          const float fsr_ms = bridge->perf_pass_avg_ms[static_cast<size_t>(
+                                   rex::gpu::AcfaPerfPass::kFxFsr)]
+                                   .load(std::memory_order_relaxed);
+          const char* fsr_tier = fsr_is4 ? "FSR 4 (ML)" : "FSR 3.1";
+          if (fsr_act) {
+            if (fsr_naa) {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "%s Active: Native AA %ux%u | %.2f ms (Prep %.2f ms) | VRAM: %.1f MB", fsr_tier,
+                  fsr_iw, fsr_ih, fsr_ms, prep_ms,
+                  static_cast<double>(fsr_vram) / (1024.0 * 1024.0));
+            } else {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "%s Active: %ux%u -> %ux%u | %.2f ms (Prep %.2f ms) | VRAM: %.1f MB", fsr_tier,
+                  fsr_iw, fsr_ih, fsr_ow, fsr_oh, fsr_ms, prep_ms,
+                  static_cast<double>(fsr_vram) / (1024.0 * 1024.0));
+            }
+            ImGui::TextDisabled("FidelityFX %u.%u.%u | Evals: %llu | Fallbacks: %u", fsr_maj,
+                                fsr_min, fsr_pat, static_cast<unsigned long long>(fsr_evals),
+                                fsr_fb);
+          } else if (fsr_sup) {
+            ImGui::TextDisabled("%s Ready (Idle) | FidelityFX %u.%u.%u", fsr_tier, fsr_maj,
+                                fsr_min, fsr_pat);
+          } else if (fsr_loaded) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                               "AMD FSR Unavailable on this GPU/Driver (ffxReturnCode=%d)", fsr_rc);
+          } else {
+            ImGui::TextDisabled("AMD FSR Unavailable (FidelityFX SDK 2.4 DLLs missing)");
+          }
+
+          const bool xess_act = bridge->xess_active_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool xess_naa = bridge->xess_is_native_aa.load(std::memory_order_relaxed) != 0;
+          const bool xess_xmx = bridge->xess_is_xmx.load(std::memory_order_relaxed) != 0;
+          const uint32_t xess_maj = bridge->xess_ver_major.load(std::memory_order_relaxed);
+          const uint32_t xess_min = bridge->xess_ver_minor.load(std::memory_order_relaxed);
+          const uint32_t xess_pat = bridge->xess_ver_patch.load(std::memory_order_relaxed);
+          const uint32_t xefx_maj = bridge->xess_xefx_ver_major.load(std::memory_order_relaxed);
+          const uint32_t xefx_min = bridge->xess_xefx_ver_minor.load(std::memory_order_relaxed);
+          const uint32_t xefx_pat = bridge->xess_xefx_ver_patch.load(std::memory_order_relaxed);
+          const uint32_t xess_iw = bridge->xess_in_width.load(std::memory_order_relaxed);
+          const uint32_t xess_ih = bridge->xess_in_height.load(std::memory_order_relaxed);
+          const uint32_t xess_ow = bridge->xess_out_width.load(std::memory_order_relaxed);
+          const uint32_t xess_oh = bridge->xess_out_height.load(std::memory_order_relaxed);
+          const uint64_t xess_vram = bridge->xess_vram_bytes.load(std::memory_order_relaxed);
+          const int32_t xess_rc = bridge->xess_last_result.load(std::memory_order_relaxed);
+          const uint64_t xess_evals = bridge->xess_eval_count.load(std::memory_order_relaxed);
+          const uint32_t xess_fb = bridge->xess_fallback_count.load(std::memory_order_relaxed);
+          const float xess_ms = bridge->perf_pass_avg_ms[static_cast<size_t>(
+                                    rex::gpu::AcfaPerfPass::kFxXess)]
+                                    .load(std::memory_order_relaxed);
+          const char* xess_path = xess_xmx ? "Intel XMX/XeFX" : "DP4a SM6.4";
+          if (xess_act) {
+            if (xess_naa) {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "XeSS Active (%s): Native AA %ux%u | %.2f ms (Prep %.2f ms) | VRAM: %.1f MB",
+                  xess_path, xess_iw, xess_ih, xess_ms, prep_ms,
+                  static_cast<double>(xess_vram) / (1024.0 * 1024.0));
+            } else {
+              ImGui::TextColored(
+                  ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                  "XeSS Active (%s): %ux%u -> %ux%u | %.2f ms (Prep %.2f ms) | VRAM: %.1f MB",
+                  xess_path, xess_iw, xess_ih, xess_ow, xess_oh, xess_ms, prep_ms,
+                  static_cast<double>(xess_vram) / (1024.0 * 1024.0));
+            }
+            ImGui::TextDisabled("XeSS %u.%u.%u (XeFX %u.%u.%u) | Evals: %llu | Fallbacks: %u",
+                                xess_maj, xess_min, xess_pat, xefx_maj, xefx_min, xefx_pat,
+                                static_cast<unsigned long long>(xess_evals), xess_fb);
+          } else if (xess_sup) {
+            ImGui::TextDisabled("XeSS Ready (Idle, %s) | SDK %u.%u.%u", xess_path, xess_maj,
+                                xess_min, xess_pat);
+          } else if (xess_loaded) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                               "Intel XeSS Unavailable on this GPU/Driver (xess_result=%d)",
+                               xess_rc);
+          } else {
+            ImGui::TextDisabled("Intel XeSS Unavailable (xess/libxess.dll missing)");
+          }
+          if (jit_ok > 0u || jit_skip > 0u) {
+            ImGui::TextDisabled("Jitter 3D Draws: %u applied | %u skipped (top VS: %016llX)",
+                                jit_ok, jit_skip, static_cast<unsigned long long>(jit_skip_vs));
+          }
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Low Latency (Reflex / Anti-Lag 2 / XeLL)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("low_latency");
+          const bool r_sup = bridge->reflex_supported.load(std::memory_order_relaxed) != 0;
+          const bool al_sup = bridge->antilag2_supported.load(std::memory_order_relaxed) != 0;
+          const bool xl_sup = bridge->xell_supported.load(std::memory_order_relaxed) != 0;
+
+          static constexpr const char* kLowLatencyModes[] = {
+              "Off",
+              "NVIDIA Reflex",
+              "NVIDIA Reflex + Boost",
+              "AMD Anti-Lag 2",
+              "Intel XeLL",
+          };
+          auto ll_item_enabled = [&](int idx) -> bool {
+            switch (idx) {
+              case 0:
+                return true;
+              case 1:
+              case 2:
+                return r_sup;
+              case 3:
+                return al_sup;
+              case 4:
+                return xl_sup;
+              default:
+                return false;
+            }
+          };
+          int ll_mode = std::clamp(
+              static_cast<int>(bridge->low_latency_mode.load(std::memory_order_relaxed)), 0, 4);
+          if (ImGui::BeginCombo("Low Latency", kLowLatencyModes[ll_mode])) {
+            for (int i = 0; i < 5; ++i) {
+              const bool item_ok = ll_item_enabled(i);
+              const bool is_sel = (ll_mode == i);
+              ImGui::BeginDisabled(!item_ok);
+              if (ImGui::Selectable(kLowLatencyModes[i], is_sel)) {
+                ll_mode = i;
+                bridge->low_latency_mode.store(static_cast<uint32_t>(i),
+                                               std::memory_order_relaxed);
+              }
+              if (is_sel) {
+                ImGui::SetItemDefaultFocus();
+              }
+              ImGui::EndDisabled();
+            }
+            ImGui::EndCombo();
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Select low-latency frame pacing technology:\n"
+                "- NVIDIA Reflex / Reflex + Boost: NVIDIA GPUs.\n"
+                "- AMD Anti-Lag 2: AMD RDNA 1+ GPUs (Adrenalin 24.7.1+; Alt+Shift+L for overlay).\n"
+                "- Intel XeLL: Intel Arc / compatible Xe GPUs.");
+          }
+
+          const bool selected_supported =
+              (ll_mode == 1 || ll_mode == 2) ? r_sup
+                                             : (ll_mode == 3 ? al_sup : (ll_mode == 4 ? xl_sup : r_sup));
+          const bool fps_limit_enabled =
+              (ll_mode == 0 && r_sup) || (ll_mode != 0 && selected_supported);
+          ImGui::BeginDisabled(!fps_limit_enabled);
+          int ll_fps =
+              static_cast<int>(bridge->low_latency_fps_limit.load(std::memory_order_relaxed));
+          if (ImGui::SliderInt("Low Latency FPS Limit (0=Unlimited)", &ll_fps, 0, 240)) {
+            if (ll_fps > 0 && ll_fps < 30) ll_fps = 30;
+            bridge->low_latency_fps_limit.store(static_cast<uint32_t>(ll_fps),
+                                                std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "0 = Unlimited; 30..240 caps frame rate via Reflex Sleep, Anti-Lag 2, or XeLL\n"
+                "(on AMD Anti-Lag 2 and Intel XeLL, the matching Low Latency option must be selected).");
+          }
+          ImGui::EndDisabled();
+
+          if (r_sup) {
+            bool r_markers = bridge->reflex_markers_enabled.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("Emit PCL Latency Markers", &r_markers)) {
+              bridge->reflex_markers_enabled.store(r_markers ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Emits Simulation/RenderSubmit/Present PCL markers for Reflex telemetry.");
+            }
+          }
+
+          if (ll_mode == 1 || ll_mode == 2) {
+            if (r_sup) {
+              const bool r_act = bridge->reflex_active.load(std::memory_order_relaxed) != 0;
+              const uint32_t r_be = bridge->reflex_backend.load(std::memory_order_relaxed);
+              const uint64_t r_sleeps = bridge->reflex_sleep_count.load(std::memory_order_relaxed);
+              const char* be_name = (r_be == 1u) ? "Streamline" : (r_be == 2u ? "NVAPI" : "None");
+              if (r_act) {
+                ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                                   "NVIDIA Reflex Active (%s) | Sleeps: %llu", be_name,
+                                   static_cast<unsigned long long>(r_sleeps));
+              } else {
+                ImGui::TextDisabled("NVIDIA Reflex Initializing (%s)...", be_name);
+              }
+              if (bridge->reflex_has_latency_report.load(std::memory_order_relaxed) != 0u) {
+                const float tot = bridge->reflex_total_ms.load(std::memory_order_relaxed);
+                const float sim = bridge->reflex_sim_ms.load(std::memory_order_relaxed);
+                const float sub = bridge->reflex_render_submit_ms.load(std::memory_order_relaxed);
+                const float osq = bridge->reflex_os_queue_ms.load(std::memory_order_relaxed);
+                const float gact = bridge->reflex_gpu_active_ms.load(std::memory_order_relaxed);
+                const float gfrm = bridge->reflex_gpu_frame_ms.load(std::memory_order_relaxed);
+                ImGui::TextDisabled(
+                    "PC Latency: %.2f ms (Sim %.2f | Sub %.2f | OSQ %.2f | GPU %.2f | Frame %.2f)",
+                    tot, sim, sub, osq, gact, gfrm);
+              }
+            } else {
+              ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                                 "NVIDIA Reflex unavailable on this GPU");
+            }
+          } else if (ll_mode == 3) {
+            if (al_sup) {
+              const bool al_act = bridge->antilag2_active.load(std::memory_order_relaxed) != 0;
+              const uint64_t al_upd = bridge->antilag2_update_count.load(std::memory_order_relaxed);
+              const uint64_t al_eof =
+                  bridge->antilag2_end_of_frame_count.load(std::memory_order_relaxed);
+              if (al_act) {
+                ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                                   "AMD Anti-Lag 2 Active | Updates: %llu | EOF: %llu",
+                                   static_cast<unsigned long long>(al_upd),
+                                   static_cast<unsigned long long>(al_eof));
+              } else {
+                ImGui::TextDisabled("AMD Anti-Lag 2 Initializing...");
+              }
+              ImGui::TextDisabled("Tip: Press Alt+Shift+L for Radeon Anti-Lag 2 Latency Monitor");
+            } else {
+              ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                                 "AMD Anti-Lag 2 unavailable (requires AMD RDNA 1+ & Adrenalin 24.7.1+)");
+            }
+          } else if (ll_mode == 4) {
+            if (xl_sup) {
+              const bool xl_act = bridge->xell_active.load(std::memory_order_relaxed) != 0;
+              const uint32_t xl_maj = bridge->xell_ver_major.load(std::memory_order_relaxed);
+              const uint32_t xl_min = bridge->xell_ver_minor.load(std::memory_order_relaxed);
+              const uint32_t xl_pat = bridge->xell_ver_patch.load(std::memory_order_relaxed);
+              const uint64_t xl_sleeps = bridge->xell_sleep_count.load(std::memory_order_relaxed);
+              if (xl_act) {
+                ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                                   "Intel XeLL %u.%u.%u Active | Sleeps: %llu", xl_maj, xl_min,
+                                   xl_pat, static_cast<unsigned long long>(xl_sleeps));
+              } else {
+                ImGui::TextDisabled("Intel XeLL %u.%u.%u Initializing...", xl_maj, xl_min, xl_pat);
+              }
+              if (bridge->xell_has_latency_report.load(std::memory_order_relaxed) != 0u) {
+                const float tot = bridge->xell_total_ms.load(std::memory_order_relaxed);
+                const float sim = bridge->xell_sim_ms.load(std::memory_order_relaxed);
+                const float sub = bridge->xell_render_submit_ms.load(std::memory_order_relaxed);
+                const float pres = bridge->xell_present_ms.load(std::memory_order_relaxed);
+                ImGui::TextDisabled("XeLL Latency: %.2f ms (Sim %.2f | Sub %.2f | Pres %.2f)", tot,
+                                    sim, sub, pres);
+              }
+            } else {
+              ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                                 "Intel XeLL unavailable (requires Intel Arc / compatible Xe GPU)");
+            }
+          } else {
+            if (r_sup) {
+              const uint32_t r_be = bridge->reflex_backend.load(std::memory_order_relaxed);
+              const char* be_name = (r_be == 1u) ? "Streamline" : (r_be == 2u ? "NVAPI" : "None");
+              ImGui::TextDisabled("Available on this GPU: NVIDIA Reflex (%s)", be_name);
+            } else if (al_sup) {
+              ImGui::TextDisabled("Available on this GPU: AMD Anti-Lag 2");
+            } else if (xl_sup) {
+              ImGui::TextDisabled("Available on this GPU: Intel XeLL");
+            } else {
+              ImGui::TextDisabled("No hardware low-latency backend detected on this GPU/driver");
+            }
+          }
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Supersampling (SSAA) & GPU Headroom")) {
           ImGui::PushID("ssaa");
           int filter_idx = static_cast<int>(bridge->ssaa_filter.load(std::memory_order_relaxed));
           filter_idx = std::clamp(filter_idx, 0, 3);
@@ -1664,6 +2359,14 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
         if (ImGui::CollapsingHeader("SMAA 1x (Morphological AA)", ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("smaa");
+          const bool smaa_suppressed_by_upscaler =
+              (bridge->upscaler_backend.load(std::memory_order_relaxed) != 0u) ||
+              (bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u);
+          if (smaa_suppressed_by_upscaler) {
+            ImGui::TextDisabled(
+                "Disabled while Upscaling (DLSS / FSR / XeSS / RUBICON-SR) is active.");
+          }
+          ImGui::BeginDisabled(smaa_suppressed_by_upscaler);
           bool smaa_enabled = bridge->smaa_enabled.load(std::memory_order_relaxed) != 0;
           if (ImGui::Checkbox("Enable SMAA 1x (Default Pre-HUD AA)", &smaa_enabled)) {
             bridge->smaa_enabled.store(smaa_enabled ? 1u : 0u, std::memory_order_relaxed);
@@ -1741,14 +2444,26 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           } else {
             ImGui::TextDisabled("SMAA 1x: Idle");
           }
+          ImGui::EndDisabled();
           ImGui::PopID();
         }
 
         if (ImGui::CollapsingHeader("RUBICON-SR (Temporal Upscaler & Native AA)")) {
           ImGui::PushID("rubicon_aa");
-          bool aa_enabled = bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0;
+          const uint32_t be_now = bridge->upscaler_backend.load(std::memory_order_relaxed);
+          bool aa_enabled = (be_now == 1u) ||
+                            (be_now == 0u &&
+                             bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u);
           if (ImGui::Checkbox("Enable RUBICON-SR", &aa_enabled)) {
             bridge->rubicon_aa_enabled.store(aa_enabled ? 1u : 0u, std::memory_order_relaxed);
+            if (aa_enabled) {
+              bridge->upscaler_backend.store(1u, std::memory_order_relaxed);
+              const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
+              bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+              bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
+            } else if (be_now == 1u) {
+              bridge->upscaler_backend.store(0u, std::memory_order_relaxed);
+            }
           }
           static constexpr const char* kSrModes[] = {
               "Auto (Upscale to Display / Native AA)",
@@ -1760,6 +2475,13 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           if (ImGui::Combo("Mode", &sr_mode, kSrModes, 3)) {
             bridge->rubicon_sr_mode.store(static_cast<uint32_t>(sr_mode),
                                           std::memory_order_relaxed);
+            if (bridge->upscaler_backend.load(std::memory_order_relaxed) == 1u) {
+              if (sr_mode == 1) {
+                bridge->upscaler_mode.store(3u, std::memory_order_relaxed);
+              } else if (bridge->upscaler_mode.load(std::memory_order_relaxed) == 3u) {
+                bridge->upscaler_mode.store(2u, std::memory_order_relaxed);
+              }
+            }
           }
           bool dyn_mv = bridge->rubicon_sr_dynamic_mv.load(std::memory_order_relaxed) != 0;
           if (ImGui::Checkbox("Dynamic Object Motion Vectors (GPU)", &dyn_mv)) {
@@ -2604,7 +3326,8 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         if (ImGui::Combo("Debug View", &debug_view, kDebugViewNames.data(),
                          static_cast<int>(kDebugViewNames.size()))) {
           bridge->debug_view.store(static_cast<uint32_t>(debug_view), std::memory_order_relaxed);
-          if ((debug_view == 10 || debug_view == 13 || debug_view == 15) &&
+          if ((debug_view == 10 || debug_view == 13 || debug_view == 15 || debug_view == 18 ||
+               debug_view == 21 || debug_view == 26) &&
               bridge->split_pos.load(std::memory_order_relaxed) >= 0.99f) {
             bridge->split_pos.store(0.5f, std::memory_order_relaxed);
           }
