@@ -1,4 +1,5 @@
 #include "acfa_debug_ui.h"
+#include "acfa_lod_state.h"
 
 #include <algorithm>
 #include <array>
@@ -477,6 +478,15 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "planar_reflection_half_res="
       << bridge.planar_reflection_half_res.load(std::memory_order_relaxed) << '\n';
 
+  {
+    const auto& lod_state = GetMeshLodState();
+    out << "\n[lod]\n";
+    out << "disable_mesh_lod=" << lod_state.disable_mesh_lod.load(std::memory_order_relaxed)
+        << '\n';
+    out << "disable_shadow_lod=" << lod_state.disable_shadow_lod.load(std::memory_order_relaxed)
+        << '\n';
+  }
+
   out.flush();
   return out.good();
 }
@@ -873,6 +883,10 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.split_pos);
     } else if (key == "planar_reflection_half_res") {
       ParseAndStoreUint(val, 0u, 1u, bridge.planar_reflection_half_res);
+    } else if (key == "disable_mesh_lod") {
+      ParseAndStoreUint(val, 0u, 1u, GetMeshLodState().disable_mesh_lod);
+    } else if (key == "disable_shadow_lod") {
+      ParseAndStoreUint(val, 0u, 1u, GetMeshLodState().disable_shadow_lod);
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -1244,6 +1258,16 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.planar_reflection_half_res.store(
       defaults.planar_reflection_half_res.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
+  {
+    const MeshLodState lod_defaults{};
+    auto& lod_state = GetMeshLodState();
+    lod_state.disable_mesh_lod.store(
+        lod_defaults.disable_mesh_lod.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    lod_state.disable_shadow_lod.store(
+        lod_defaults.disable_shadow_lod.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+  }
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -2293,6 +2317,20 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             bridge->shadow_disable_caster_cull.store(disable_cull ? 1u : 0u,
                                                      std::memory_order_relaxed);
           }
+          {
+            auto& lod_state = GetMeshLodState();
+            bool disable_shadow_lod =
+                lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Disable Shadow Mesh LODs & Pop-In", &disable_shadow_lod)) {
+              lod_state.disable_shadow_lod.store(disable_shadow_lod ? 1u : 0u,
+                                                 std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Forces shadow caster slot (slot 3) to highest existing LOD (0 with null-LOD0 "
+                  "fallback) and prevents shadow-slot distance pop-out.");
+            }
+          }
           SliderFloatWithRevert("Cascade 0 Split Scale", bridge->shadow_c0_split_scale,
                                 defs.shadow_c0_split_scale.load(std::memory_order_relaxed), 0.25f,
                                 2.00f, "%.2fx");
@@ -2474,6 +2512,37 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       // ==================== MISC EFFECTS ====================
       if (ImGui::BeginTabItem("Misc Effects")) {
         ImGui::PushID("motion_blur");
+        if (ImGui::CollapsingHeader("Mesh LOD & Pop-In", ImGuiTreeNodeFlags_DefaultOpen)) {
+          auto& lod_state = GetMeshLodState();
+          bool disable_mesh_lod = lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Mesh LODs & Pop-In (Main + Reflections)",
+                              &disable_mesh_lod)) {
+            lod_state.disable_mesh_lod.store(disable_mesh_lod ? 1u : 0u,
+                                             std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Forces main & reflection model slots (0, 1) to LOD 0 (with fallback to lowest "
+                "existing LOD 1..3 if LOD 0 is null) and disables distance pop-out. Also prevents "
+                "LOD1/LOD2 low-res _l texture swaps and Bumpmap->Default shader downgrades.");
+          }
+          bool disable_shadow_lod =
+              lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Shadow Mesh LODs & Pop-In", &disable_shadow_lod)) {
+            lod_state.disable_shadow_lod.store(disable_shadow_lod ? 1u : 0u,
+                                               std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Forces shadow caster slot (slot 3) to highest existing LOD (0 with null-LOD0 "
+                "fallback) and disables shadow-slot distance pop-out.");
+          }
+          ImGui::Text("LOD Overrides/Frame: Main/Refl %u | Shadow %u | Non-LOD0 Fallback %u",
+                      lod_state.main_override_last_frame.load(std::memory_order_relaxed),
+                      lod_state.shadow_override_last_frame.load(std::memory_order_relaxed),
+                      lod_state.fallback_non_lod0_last_frame.load(std::memory_order_relaxed));
+        }
+
         if (ImGui::CollapsingHeader("Motion Blur", ImGuiTreeNodeFlags_DefaultOpen)) {
           bool disable_mb = bridge->disable_motion_blur.load(std::memory_order_relaxed) != 0;
           bool disable_zb = bridge->disable_zoom_blur.load(std::memory_order_relaxed) != 0;

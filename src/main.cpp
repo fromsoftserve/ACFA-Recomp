@@ -37,6 +37,8 @@ class AcfaApp : public rex::app::TitleApp {
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.clear_memory_page_state", "false"));
     REX_TRY_VOID(
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.direct_host_resolve", "false"));
+    REX_TRY_VOID(
+        settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.disable_2x_msaa", "true"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.anisotropic_override", "5")); // 5 = 16x AF (Range -1..5)
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "gpu.resolution_scale_x", "2"));

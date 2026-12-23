@@ -1,5 +1,6 @@
 // acfa - ReXGlue Recompiled Project
 
+#include "acfa_lod_state.h"
 #include "generated/default/acfa_funcs.h"
 
 #include <algorithm>
@@ -50,6 +51,15 @@ rex::gpu::AcfaFoundationBridge* GetBridge() {
 }
 
 }  // namespace
+
+namespace acfa {
+
+MeshLodState& GetMeshLodState() {
+  static MeshLodState s_state{};
+  return s_state;
+}
+
+}  // namespace acfa
 
 REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 light_dir)) {
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
@@ -411,6 +421,18 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
 // and before sub_82640798(tiling_mgr) queries *(entry + 48). When *(entry + 48) == 0, AC:FA uses
 // its built-in untiled 1x MSAA scene path (1280x720 = 1440 tiles <= 2048 EDRAM limit).
 REX_DETOUR(sub_82640718, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg2)) {
+  {
+    auto& lod_state = acfa::GetMeshLodState();
+    lod_state.main_override_last_frame.store(
+        lod_state.main_override_calls.exchange(0u, std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    lod_state.shadow_override_last_frame.store(
+        lod_state.shadow_override_calls.exchange(0u, std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    lod_state.fallback_non_lod0_last_frame.store(
+        lod_state.fallback_non_lod0_calls.exchange(0u, std::memory_order_relaxed),
+        std::memory_order_relaxed);
+  }
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   if (tiling_mgr != 0u && frame && frame->base) {
@@ -494,4 +516,108 @@ REX_DETOUR(sub_82710220, void, (PPCContext& ctx)) {
     }
   }
   original(ctx);
+}
+
+namespace {
+
+// Resolves the lowest existing non-null LOD (0..3) drawable pointer in a model
+// instance's [state=0..2][lod=0..4][slot=0..3] table (matching sub_8254E1E0 and
+// sub_8254EF80: byte offset = ((state * 5 + lod + 3) * 4 + slot) * 4).
+// Returns false only if inputs are out of range so the caller can defer to original().
+bool ResolveHighestDetailDrawable(const rex::u8* base, rex::u32 model_inst, rex::u32 state,
+                                  rex::u32 slot, acfa::MeshLodState& lod_state,
+                                  rex::u32& out_lod, rex::u32& out_drawable) {
+  if (!base || model_inst == 0u || model_inst > 0xFFFFFE00u || slot >= 4u) {
+    return false;
+  }
+  if (state == 4u) {
+    state = rex::memory::load_and_swap<rex::u32>(base + model_inst + 288u);
+  }
+  if (state >= 3u) {
+    return false;
+  }
+  for (rex::u32 lod = 0u; lod < 4u; ++lod) {
+    const rex::u32 offset = ((state * 5u + lod + 3u) * 4u + slot) * 4u;
+    const rex::u32 drawable = rex::memory::load_and_swap<rex::u32>(base + model_inst + offset);
+    if (drawable != 0u) {
+      if (lod > 0u) {
+        lod_state.fallback_non_lod0_calls.fetch_add(1u, std::memory_order_relaxed);
+      }
+      out_lod = lod;
+      out_drawable = drawable;
+      return true;
+    }
+  }
+  out_lod = 0u;
+  out_drawable = 0u;
+  return true;
+}
+
+}  // namespace
+
+// Mesh LOD & Pop-In Override (Mode A: slots 0/1 main+reflection, Mode C: slot 3 shadow).
+// Uses REX_HOOK_RAW (not REX_DETOUR) for three reasons:
+// 1. REX_DETOUR asserts frame.ran_original in Debug builds when returning early without calling
+//    original(); REX_HOOK_RAW cleanly forwards to __imp__sub_* only when disabled/fallback.
+// 2. Callers sub_8254F5D0/sub_8254F460 rely on sub_8254EDF8 preserving r4/r6, and sub_8254F148
+//    relies on sub_8254EF80 preserving r4/r7; updating only ctx.r3.u64 preserves all registers.
+// 3. Avoids per-model RunDetour/DetourScope overhead on the hot visibility loop.
+REX_EXTERN(__imp__sub_8254EDF8);
+REX_HOOK_RAW(sub_8254EDF8) {
+  const rex::u32 slot = ctx.r6.u32;
+  auto& lod_state = acfa::GetMeshLodState();
+  const bool is_shadow = (slot == 3u);
+  const bool is_main_or_refl = (slot == 0u || slot == 1u);
+  const bool enabled =
+      (is_shadow && lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u) ||
+      (is_main_or_refl && lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u);
+  if (!enabled) {
+    __imp__sub_8254EDF8(ctx, base);
+    return;
+  }
+
+  rex::u32 best_lod = 0u;
+  rex::u32 best_drawable = 0u;
+  if (!ResolveHighestDetailDrawable(base, ctx.r3.u32, 4u, slot, lod_state, best_lod,
+                                    best_drawable)) {
+    __imp__sub_8254EDF8(ctx, base);
+    return;
+  }
+
+  if (is_shadow) {
+    lod_state.shadow_override_calls.fetch_add(1u, std::memory_order_relaxed);
+  } else {
+    lod_state.main_override_calls.fetch_add(1u, std::memory_order_relaxed);
+  }
+  ctx.r3.u64 = best_lod;
+}
+
+REX_EXTERN(__imp__sub_8254EF80);
+REX_HOOK_RAW(sub_8254EF80) {
+  const rex::u32 slot = ctx.r6.u32;
+  auto& lod_state = acfa::GetMeshLodState();
+  const bool is_shadow = (slot == 3u);
+  const bool is_main_or_refl = (slot == 0u || slot == 1u);
+  const bool enabled =
+      (is_shadow && lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u) ||
+      (is_main_or_refl && lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u);
+  if (!enabled) {
+    __imp__sub_8254EF80(ctx, base);
+    return;
+  }
+
+  rex::u32 best_lod = 0u;
+  rex::u32 best_drawable = 0u;
+  if (!ResolveHighestDetailDrawable(base, ctx.r3.u32, ctx.r7.u32, slot, lod_state, best_lod,
+                                    best_drawable)) {
+    __imp__sub_8254EF80(ctx, base);
+    return;
+  }
+
+  if (is_shadow) {
+    lod_state.shadow_override_calls.fetch_add(1u, std::memory_order_relaxed);
+  } else {
+    lod_state.main_override_calls.fetch_add(1u, std::memory_order_relaxed);
+  }
+  ctx.r3.u64 = best_drawable;
 }
