@@ -12,6 +12,7 @@
 
 #include "acfa_debug_ui.h"
 #include "acfa_save_paths.h"
+#include "acfa_workbench_ipc.h"
 #include "generated/default/acfa_init.h"
 
 class AcfaApp : public rex::app::TitleApp {
@@ -75,7 +76,13 @@ class AcfaApp : public rex::app::TitleApp {
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
     REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
+    acfa::StartWorkbenchIpc(GetUI());
     return rex::Ok();
+  }
+
+  void OnRelease() override {
+    acfa::StopWorkbenchIpc();
+    TitleApp::OnRelease();
   }
 
  private:

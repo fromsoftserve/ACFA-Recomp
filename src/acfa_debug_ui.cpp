@@ -1,5 +1,6 @@
 #include "acfa_debug_ui.h"
 #include "acfa_lod_state.h"
+#include "acfa_workbench_ipc.h"
 
 #include <algorithm>
 #include <array>
@@ -543,6 +544,18 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
     out << "disable_shadow_lod=" << lod_state.disable_shadow_lod.load(std::memory_order_relaxed)
         << '\n';
   }
+  {
+    const auto& ms = GetMapShadowState();
+    out << "\n[map_shadows]\n";
+    out << "enable_all_map_shadows=" << ms.enable_all_map_shadows.load(std::memory_order_relaxed)
+        << '\n';
+    out << "enable_object_shadows=" << ms.enable_object_shadows.load(std::memory_order_relaxed)
+        << '\n';
+    out << "replace_sparse_retail_smd="
+        << ms.replace_sparse_retail_smd.load(std::memory_order_relaxed) << '\n';
+    out << "promote_shadow_receiver=" << ms.promote_shadow_receiver.load(std::memory_order_relaxed)
+        << '\n';
+  }
 
   out.flush();
   return out.good();
@@ -1023,6 +1036,14 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, GetMeshLodState().disable_mesh_lod);
     } else if (key == "disable_shadow_lod") {
       ParseAndStoreUint(val, 0u, 1u, GetMeshLodState().disable_shadow_lod);
+    } else if (key == "enable_all_map_shadows") {
+      ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().enable_all_map_shadows);
+    } else if (key == "enable_object_shadows") {
+      ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().enable_object_shadows);
+    } else if (key == "replace_sparse_retail_smd") {
+      ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().replace_sparse_retail_smd);
+    } else if (key == "promote_shadow_receiver") {
+      ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().promote_shadow_receiver);
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -1437,6 +1458,22 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
         lod_defaults.disable_shadow_lod.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
   }
+  {
+    const MapShadowState ms_defaults{};
+    auto& ms = GetMapShadowState();
+    ms.enable_all_map_shadows.store(
+        ms_defaults.enable_all_map_shadows.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    ms.enable_object_shadows.store(
+        ms_defaults.enable_object_shadows.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    ms.replace_sparse_retail_smd.store(
+        ms_defaults.replace_sparse_retail_smd.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+    ms.promote_shadow_receiver.store(
+        ms_defaults.promote_shadow_receiver.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+  }
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -1540,6 +1577,8 @@ bool DragFloatWithRevert(const char* label, std::atomic<float>& field, float def
 
 class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
  public:
+  explicit AcfaDebugPanelOverlay(rex::ui::IUISystem& ui) : ui_(ui) {}
+
   bool WantsExclusiveInput() const override { return false; }
 
   bool Draw(ImGuiIO& /*io*/) override {
@@ -1593,6 +1632,15 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       ResetF6SettingsToDefaults(*bridge);
       status_ok_ = true;
       status_msg_ = "Reset to defaults (unsaved)";
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Pin Artifact (F10)")) {
+      ui_.ShowOverlay("acfa_debug", false);
+      ui_.ShowOverlay("acfa_pin_artifact", true);
+    }
+    if (IsWorkbenchIpcRunning()) {
+      ImGui::SameLine();
+      ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "[IPC: acfa]");
     }
     if (!status_msg_.empty()) {
       const ImVec4 color =
@@ -3053,6 +3101,56 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                   "fallback) and prevents shadow-slot distance pop-out.");
             }
           }
+          ImGui::Separator();
+          {
+            auto& ms = GetMapShadowState();
+            ImGui::TextUnformatted("All Map & Object FLVER Shadows (Single-Sided SMD4)");
+            bool all_map_sh = ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Enable All Map/Object FLVER Shadows (Live A/B)", &all_map_sh)) {
+              ms.enable_all_map_shadows.store(all_map_sh ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Promotes non-casting MSB MapPieces/Objects (Gate 1) and synthesizes retail-"
+                  "identical single-sided SMD4 shadow meshes from FLVER0 (Gate 2, zero CULL_NONE). "
+                  "Toggle live in-mission for instant A/B comparison!");
+            }
+            bool obj_sh = ms.enable_object_shadows.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Include Objects (Cranes/Towers/Props) [Next Load]", &obj_sh)) {
+              ms.enable_object_shadows.store(obj_sh ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool rep_sparse = ms.replace_sparse_retail_smd.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Replace Simplified Retail Shadow Meshes (<85% tris) [Next Load]",
+                                &rep_sparse)) {
+              ms.replace_sparse_retail_smd.store(rep_sparse ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Replaces simplified retail *_s.smd proxies (<85%% of FLVER0 opaque tris, e.g. "
+                  "m060 hallways & rooftop decks) with exact 1:1 FLVER0 shadow geometry.");
+            }
+            bool prom_recv = ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Also Promote Shadow Receiver (IsShadowDest) [Next Load]",
+                                &prom_recv)) {
+              ms.promote_shadow_receiver.store(prom_recv ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::TextDisabled(
+                "Gate 1 Promoted: %u MapPieces, %u Objects",
+                ms.promoted_map_parts.load(std::memory_order_relaxed),
+                ms.promoted_obj_parts.load(std::memory_order_relaxed));
+            ImGui::TextDisabled(
+                "Gate 2 Synthesized: %u models (%u LODs, %u meshes, %u multi-bone, %u sparse)",
+                ms.synth_models.load(std::memory_order_relaxed),
+                ms.synth_lods.load(std::memory_order_relaxed),
+                ms.synth_meshes.load(std::memory_order_relaxed),
+                ms.synth_multibone_models.load(std::memory_order_relaxed),
+                ms.replaced_sparse_smds.load(std::memory_order_relaxed));
+            ImGui::TextDisabled(
+                "Filtered: %u translucent, %u skinned | Failures: %u",
+                ms.skipped_translucent_meshes.load(std::memory_order_relaxed),
+                ms.skipped_skinned_meshes.load(std::memory_order_relaxed),
+                ms.synth_failures.load(std::memory_order_relaxed));
+          }
           SliderFloatWithRevert("Cascade 0 Split Scale", bridge->shadow_c0_split_scale,
                                 defs.shadow_c0_split_scale.load(std::memory_order_relaxed), 0.25f,
                                 2.00f, "%.2fx");
@@ -3765,6 +3863,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
   }
 
  private:
+  rex::ui::IUISystem& ui_;
   std::string status_msg_;
   bool status_ok_ = true;
   bool show_inactive_passes_ = false;
@@ -3859,8 +3958,216 @@ class AcfaFrameDumperOverlay final : public rex::ui::DialogBase {
   }
 };
 
-std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugPanelOverlay(rex::ui::IUISystem& /*ui*/) {
-  return std::make_unique<AcfaDebugPanelOverlay>();
+class AcfaPinArtifactOverlay final : public rex::ui::DialogBase {
+ public:
+  bool WantsExclusiveInput() const override { return true; }
+
+  void OnShow() override {
+    phase_ = Phase::kCircle;
+    dragging_ = false;
+    has_circle_ = false;
+    focus_input_ = false;
+    pending_submit_frames_ = 0;
+    probe_seq_ = 0;
+    have_probe_ = false;
+    note_buf_[0] = '\0';
+  }
+
+  bool Draw(ImGuiIO& io) override {
+    if (pending_submit_frames_ > 0) {
+      --pending_submit_frames_;
+      if (pending_submit_frames_ == 0) {
+        const auto res = SubmitPinArtifact(
+            static_cast<int>(std::lround(circle_center_.x)),
+            static_cast<int>(std::lround(circle_center_.y)),
+            static_cast<int>(std::lround(circle_radius_)),
+            static_cast<int>(std::lround(io.DisplaySize.x)),
+            static_cast<int>(std::lround(io.DisplaySize.y)),
+            note_buf_, have_probe_ ? &probe_res_ : nullptr);
+        (void)res;
+        return false;
+      }
+      return true;
+    }
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      return false;
+    }
+
+    if (probe_seq_ != 0 && !have_probe_) {
+      rex::gpu::AcfaPixelProbeResult pr = {};
+      if (TryReadLivePixelProbe(pr) && pr.seq >= probe_seq_) {
+        probe_res_ = pr;
+        have_probe_ = true;
+      }
+    }
+
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const ImVec2 disp = io.DisplaySize;
+
+    fg->AddRect(ImVec2(2.0f, 2.0f), ImVec2(disp.x - 2.0f, disp.y - 2.0f),
+                IM_COL32(92, 212, 255, 210), 0.0f, 0, 2.5f);
+
+    const char* banner =
+        (phase_ == Phase::kCircle)
+            ? "F10 PIN ARTIFACT FOR NEON  |  Click & drag to circle the issue  |  ESC to cancel"
+            : "F10 PIN ARTIFACT FOR NEON  |  Add a short note and press Enter to send  |  ESC to cancel";
+    const ImVec2 txt_sz = ImGui::CalcTextSize(banner);
+    const float bx0 = (disp.x - txt_sz.x) * 0.5f - 16.0f;
+    const float bx1 = (disp.x + txt_sz.x) * 0.5f + 16.0f;
+    fg->AddRectFilled(ImVec2(bx0, 12.0f), ImVec2(bx1, 42.0f), IM_COL32(12, 18, 24, 228), 5.0f);
+    fg->AddRect(ImVec2(bx0, 12.0f), ImVec2(bx1, 42.0f), IM_COL32(92, 212, 255, 230), 5.0f, 0, 1.5f);
+    fg->AddText(ImVec2(bx0 + 16.0f, 20.0f), IM_COL32(215, 245, 255, 255), banner);
+
+    if (phase_ == Phase::kCircle) {
+      ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+      ImGui::SetNextWindowSize(disp);
+      constexpr ImGuiWindowFlags kCanvasFlags =
+          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
+      if (ImGui::Begin("##acfa_pin_canvas", nullptr, kCanvasFlags)) {
+        ImGui::InvisibleButton("##acfa_pin_drag_area", disp, ImGuiButtonFlags_MouseButtonLeft);
+        if (ImGui::IsItemActive() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+          dragging_ = true;
+          has_circle_ = true;
+          circle_center_ = io.MousePos;
+          circle_radius_ = 28.0f;
+        }
+        if (dragging_ && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+          const float dx = io.MousePos.x - circle_center_.x;
+          const float dy = io.MousePos.y - circle_center_.y;
+          circle_radius_ = std::max(18.0f, std::hypot(dx, dy));
+        }
+        if (dragging_ && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+          dragging_ = false;
+          phase_ = Phase::kAnnotate;
+          focus_input_ = true;
+          have_probe_ = false;
+          const float u = (disp.x > 1.0f) ? (circle_center_.x / disp.x) : 0.5f;
+          const float v = (disp.y > 1.0f) ? (circle_center_.y / disp.y) : 0.5f;
+          probe_seq_ = RequestLivePixelProbeUv(u, v);
+        }
+      }
+      ImGui::End();
+    }
+
+    if (has_circle_) {
+      fg->AddCircle(circle_center_, circle_radius_ + 2.0f, IM_COL32(100, 220, 255, 235), 64, 2.0f);
+      fg->AddCircle(circle_center_, circle_radius_, IM_COL32(255, 64, 48, 255), 64, 3.0f);
+      fg->AddLine(ImVec2(circle_center_.x - 10.0f, circle_center_.y),
+                  ImVec2(circle_center_.x - 3.0f, circle_center_.y), IM_COL32(120, 235, 255, 255), 1.5f);
+      fg->AddLine(ImVec2(circle_center_.x + 3.0f, circle_center_.y),
+                  ImVec2(circle_center_.x + 10.0f, circle_center_.y), IM_COL32(120, 235, 255, 255), 1.5f);
+      fg->AddLine(ImVec2(circle_center_.x, circle_center_.y - 10.0f),
+                  ImVec2(circle_center_.x, circle_center_.y - 3.0f), IM_COL32(120, 235, 255, 255), 1.5f);
+      fg->AddLine(ImVec2(circle_center_.x, circle_center_.y + 3.0f),
+                  ImVec2(circle_center_.x, circle_center_.y + 10.0f), IM_COL32(120, 235, 255, 255), 1.5f);
+    }
+
+    if (phase_ == Phase::kAnnotate) {
+      constexpr float kPopW = 470.0f;
+      constexpr float kPopH = 175.0f;
+      float px = circle_center_.x + circle_radius_ + 18.0f;
+      if (px + kPopW > disp.x - 16.0f) {
+        px = std::max(16.0f, circle_center_.x - circle_radius_ - kPopW - 18.0f);
+      }
+      float py = std::clamp(circle_center_.y - kPopH * 0.5f, 54.0f,
+                            std::max(54.0f, disp.y - kPopH - 16.0f));
+
+      ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.08f, 0.10f, 0.96f));
+      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.36f, 0.82f, 0.98f, 0.95f));
+      ImGui::SetNextWindowPos(ImVec2(px, py), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(kPopW, 0.0f), ImGuiCond_Always);
+
+      constexpr ImGuiWindowFlags kPopFlags =
+          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+          ImGuiWindowFlags_NoSavedSettings;
+      if (ImGui::Begin("Pin Artifact -> Neon (AC:FA)", nullptr, kPopFlags)) {
+        ImGui::Text("Center: (%d, %d)   Radius: %d px",
+                    static_cast<int>(std::lround(circle_center_.x)),
+                    static_cast<int>(std::lround(circle_center_.y)),
+                    static_cast<int>(std::lround(circle_radius_)));
+
+        if (have_probe_) {
+          if (probe_res_.has_depth && probe_res_.linear_z < 60000.0f) {
+            ImGui::TextColored(ImVec4(0.42f, 0.92f, 0.58f, 1.0f),
+                               "GPU Probe: Z=%.1fm | W=(%.1f, %.1f, %.1f)",
+                               probe_res_.linear_z, probe_res_.world_pos[0],
+                               probe_res_.world_pos[1], probe_res_.world_pos[2]);
+          } else {
+            ImGui::TextColored(ImVec4(0.88f, 0.80f, 0.40f, 1.0f),
+                               "GPU Probe: Sky / Background (LinearZ=%.0f)", probe_res_.linear_z);
+          }
+          if (probe_res_.has_gbuf) {
+            const char* ncls = (probe_res_.normal_class == 1u)
+                                   ? "Native"
+                                   : ((probe_res_.normal_class == 2u)
+                                          ? "Synth"
+                                          : ((probe_res_.normal_class == 3u) ? "Neural/Ovr"
+                                                                             : "Empty"));
+            ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f),
+                               "GBuf: N=(%.2f,%.2f,%.2f) [%s] | Alb=(%.2f,%.2f,%.2f)",
+                               probe_res_.world_normal[0], probe_res_.world_normal[1],
+                               probe_res_.world_normal[2], ncls, probe_res_.albedo[0],
+                               probe_res_.albedo[1], probe_res_.albedo[2]);
+          }
+        } else {
+          ImGui::TextDisabled("Probing GPU Linear-Z & G-Buffer...");
+        }
+
+        ImGui::Spacing();
+        if (focus_input_) {
+          ImGui::SetKeyboardFocusHere();
+          focus_input_ = false;
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool enter_pressed = ImGui::InputTextWithHint(
+            "##acfa_pin_note", "What looks wrong here? (press Enter to send)", note_buf_,
+            sizeof(note_buf_), ImGuiInputTextFlags_EnterReturnsTrue);
+
+        ImGui::Spacing();
+        if (enter_pressed || ImGui::Button("Send Pin to Neon (Enter)")) {
+          pending_submit_frames_ = 2;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Re-circle")) {
+          phase_ = Phase::kCircle;
+          has_circle_ = false;
+          have_probe_ = false;
+          probe_seq_ = 0;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel (ESC)")) {
+          ImGui::End();
+          ImGui::PopStyleColor(2);
+          return false;
+        }
+      }
+      ImGui::End();
+      ImGui::PopStyleColor(2);
+    }
+
+    return true;
+  }
+
+ private:
+  enum class Phase { kCircle, kAnnotate };
+
+  Phase phase_ = Phase::kCircle;
+  bool dragging_ = false;
+  bool has_circle_ = false;
+  bool focus_input_ = false;
+  int pending_submit_frames_ = 0;
+  ImVec2 circle_center_{0.0f, 0.0f};
+  float circle_radius_ = 32.0f;
+  uint64_t probe_seq_ = 0;
+  bool have_probe_ = false;
+  rex::gpu::AcfaPixelProbeResult probe_res_{};
+  char note_buf_[256]{};
+};
+
+std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugPanelOverlay(rex::ui::IUISystem& ui) {
+  return std::make_unique<AcfaDebugPanelOverlay>(ui);
 }
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugViewCyclerOverlay(rex::ui::IUISystem& /*ui*/) {
@@ -3875,14 +4182,19 @@ std::unique_ptr<rex::ui::IDialog> CreateAcfaMiniPerfHudOverlay(rex::ui::IUISyste
   return std::make_unique<AcfaMiniPerfHudOverlay>();
 }
 
+std::unique_ptr<rex::ui::IDialog> CreateAcfaPinArtifactOverlay(rex::ui::IUISystem& /*ui*/) {
+  return std::make_unique<AcfaPinArtifactOverlay>();
+}
+
 }  // namespace
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
   EnsureF6SettingsLoaded(GetBridge());
-  static constexpr std::array<rex::ui::OverlayConfig, 4> kOverlays = {{
+  static constexpr std::array<rex::ui::OverlayConfig, 5> kOverlays = {{
       {"acfa_debug", {rex::VirtualKey::kF6}, &CreateAcfaDebugPanelOverlay},
       {"acfa_debug_view_cycle", {rex::VirtualKey::kF8}, &CreateAcfaDebugViewCyclerOverlay},
       {"acfa_frame_dump", {rex::VirtualKey::kF9}, &CreateAcfaFrameDumperOverlay},
+      {"acfa_pin_artifact", {rex::VirtualKey::kF10}, &CreateAcfaPinArtifactOverlay},
       {"acfa_mini_perf_hud", {}, &CreateAcfaMiniPerfHudOverlay},
   }};
   return ui.AddOverlays(kOverlays);

@@ -1,13 +1,20 @@
 // acfa - ReXGlue Recompiled Project
 
 #include "acfa_lod_state.h"
+#include "acfa_smd4_synth.h"
 #include "generated/default/acfa_funcs.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <rex/gpu/acfa_foundation_bridge.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory/endian.h>
+#include <rex/ppc/call.h>
 #include <rex/ppc/hook.h>
 
 #ifdef _WIN32
@@ -56,6 +63,11 @@ namespace acfa {
 
 MeshLodState& GetMeshLodState() {
   static MeshLodState s_state{};
+  return s_state;
+}
+
+MapShadowState& GetMapShadowState() {
+  static MapShadowState s_state{};
   return s_state;
 }
 
@@ -620,4 +632,331 @@ REX_HOOK_RAW(sub_8254EF80) {
     lod_state.main_override_calls.fetch_add(1u, std::memory_order_relaxed);
   }
   ctx.r3.u64 = best_drawable;
+}
+
+// ============================================================================
+// All-FLVER Map & Object Shadow Casting (Gate 1 MSB + Gate 2 FLVER0 -> SMD4)
+// ============================================================================
+namespace {
+
+std::shared_mutex g_promoted_draw_infos_mtx;
+std::unordered_set<rex::u32> g_promoted_draw_infos;
+
+struct PendingSynthSmd {
+  acfa::Smd4SynthResult synth;
+};
+
+thread_local int t_model_load_depth = 0;
+thread_local std::unordered_map<rex::u32, PendingSynthSmd> t_pending_smds;
+
+struct ModelLoadScope {
+  ModelLoadScope() noexcept { ++t_model_load_depth; }
+  ~ModelLoadScope() noexcept {
+    if (--t_model_load_depth <= 0) {
+      t_model_load_depth = 0;
+      t_pending_smds.clear();
+    }
+  }
+};
+
+// Inspects an existing slot-3 SMD4 resource's trueFaceCount (+0x38 in SMD4 header)
+// for optional sparse-retail replacement (e.g., m060 stripped 152-tri hallway shadows).
+bool TryReadRetailSmd4TriCount(const rex::u8* base, rex::u32 slot3_res,
+                               uint32_t& out_tris) noexcept {
+  if (!base || slot3_res < 0x10000u || slot3_res > 0xFFFFFE00u) {
+    return false;
+  }
+  // smd_obj + 16 is inner SMD4 object; +40 is pointer to 96B SMD4 header ("SMD4").
+  const rex::u32 hdr_ptr = rex::memory::load_and_swap<rex::u32>(base + slot3_res + 16u + 40u);
+  if (hdr_ptr < 0x10000u || hdr_ptr > 0xFFFFFE00u) {
+    return false;
+  }
+  if (std::memcmp(base + hdr_ptr, "SMD4", 4) != 0) {
+    return false;
+  }
+  out_tris = rex::memory::load_and_swap<rex::u32>(base + hdr_ptr + 0x38u);
+  return true;
+}
+
+}  // namespace
+
+// Gate 1: MSB PARTS_PARAM_ST unpacker -> draw_info + 6 (u16 flags).
+// Bit 6 (0x0040) = IsShadowSrc, Bit 5 (0x0020) = IsShadowDest,
+// Bit 4 (0x0010) = vis1 (visible in main pass), Bits 14..15 (0xC000) = skybox/backdrop.
+REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
+  original(draw_info, msb_part);
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base || draw_info < 0x10000u || draw_info > 0xFFFFFE00u) {
+    return;
+  }
+  rex::u8* base = frame->base;
+  auto& ms = acfa::GetMapShadowState();
+
+  const rex::u8 part_type = base[draw_info + 0u];
+  rex::u16 flags = rex::memory::load_and_swap<rex::u16>(base + draw_info + 6u);
+
+  const bool is_map_piece = (part_type == 0u);
+  const bool is_object = (part_type == 1u);
+  const bool want_type =
+      is_map_piece || (is_object && ms.enable_object_shadows.load(std::memory_order_relaxed) != 0u);
+
+  // Never promote invisible parts (!vis1) or skyboxes/backdrops (0xC000).
+  const bool eligible = want_type && ((flags & 0x0010u) != 0u) && ((flags & 0xC000u) == 0u);
+  const bool already_caster = ((flags & 0x0040u) != 0u);
+
+  if (!eligible || already_caster) {
+    // Clear stale tracking if this guest address was recycled across missions.
+    std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
+    g_promoted_draw_infos.erase(draw_info);
+    return;
+  }
+
+  // Always promote at load time when enabled (or keep tracked so live A/B toggle in
+  // sub_8229CD10 can flip promoted casters ON/OFF in real time without mission reload).
+  if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+    flags |= 0x0040u;
+    if (ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u) {
+      flags |= 0x0020u;
+    }
+    rex::memory::store_and_swap<rex::u16>(base + draw_info + 6u, flags);
+
+    if (is_map_piece) {
+      ms.promoted_map_parts.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+      ms.promoted_obj_parts.fetch_add(1u, std::memory_order_relaxed);
+    }
+    std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
+    g_promoted_draw_infos.insert(draw_info);
+  }
+}
+
+// Live A/B toggle for Gate 1 promoted casters:
+// When enable_all_map_shadows == 1 (default), tail-calls original with ~1ns overhead.
+// When unchecked in F6, suppresses promoted draw_infos during pass_type == 3 (shadow pass)
+// so you can compare vanilla vs all-FLVER shadows live without reloading the mission.
+REX_EXTERN(__imp__sub_8229CD10);
+REX_HOOK_RAW(sub_8229CD10) {
+  auto& ms = acfa::GetMapShadowState();
+  if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+    __imp__sub_8229CD10(ctx, base);
+    return;
+  }
+
+  const rex::u32 obj = ctx.r3.u32;
+  const rex::u32 render_ctx = ctx.r4.u32;
+  __imp__sub_8229CD10(ctx, base);
+  if (ctx.r3.u32 == 0u || obj < 0x10000u || render_ctx < 0x10000u) {
+    return;
+  }
+
+  // Only inspect pass_type if this object's draw_info (obj + 320) was promoted by us.
+  const rex::u32 draw_info = obj + 320u;
+  bool was_promoted = false;
+  {
+    std::shared_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
+    was_promoted = (g_promoted_draw_infos.find(draw_info) != g_promoted_draw_infos.end());
+  }
+  if (!was_promoted) {
+    return;
+  }
+
+  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, sub_821B45D0, render_ctx);
+  if (pass_info >= 0x10000u && pass_info <= 0xFFFFFE00u) {
+    const rex::u32 pass_type = rex::memory::load_and_swap<rex::u32>(base + pass_info + 12u);
+    if (pass_type == 3u) {
+      ctx.r3.u64 = 0u;
+    }
+  }
+}
+
+// Gate 2A: Capture raw FLVER0 bytes inside sub_825327F8 before the BND/loose loader
+// frees them via sub_821D0608, synthesize single-sided SMD4, and key by slot0_res.
+REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u32 arg2)) {
+  PendingSynthSmd pending{};
+  bool have_pending = false;
+
+  auto& ms = acfa::GetMapShadowState();
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (t_model_load_depth > 0 && ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u &&
+      frame && frame->base && raw_flv_ptr >= 0x10000u && raw_flv_ptr <= 0xFFFF0000u) {
+    const rex::u8* flv = frame->base + raw_flv_ptr;
+    if (std::memcmp(flv, "FLVER\0", 6) == 0 && flv[6] == 'B') {
+      const rex::u32 data_off = rex::memory::load_and_swap<rex::u32>(flv + 0x0Cu);
+      const rex::u32 data_sz = rex::memory::load_and_swap<rex::u32>(flv + 0x10u);
+      const uint64_t total_sz = static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_sz);
+      if (data_off >= 0x80u && data_sz > 0u && total_sz <= (64ull * 1024ull * 1024ull) &&
+          static_cast<uint64_t>(raw_flv_ptr) + total_sz <= 0xFFFFFFFFull) {
+        acfa::Smd4SynthOptions opts{};
+        opts.filter_translucent_mtd = true;
+        opts.allow_multibone_rigid = true;
+        if (acfa::SynthesizeSmd4FromFlver0(flv, static_cast<size_t>(total_sz), opts,
+                                           pending.synth)) {
+          have_pending = true;
+        } else {
+          ms.skipped_translucent_meshes.fetch_add(pending.synth.skipped_translucent,
+                                                  std::memory_order_relaxed);
+          ms.skipped_skinned_meshes.fetch_add(pending.synth.skipped_skinned,
+                                              std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+
+  const rex::u32 slot0_res = original(raw_flv_ptr, arg1, arg2);
+  if (have_pending && slot0_res != 0u) {
+    t_pending_smds[slot0_res] = std::move(pending);
+  }
+  return slot0_res;
+}
+
+// Gate 2B: Populate missing (or optionally sparse retail) slot 3 SMD4 shadow drawables
+// on every loaded model resource right after sub_825529B0 finishes loading its MLB files.
+REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
+  ModelLoadScope scope{};
+  const rex::u32 ret = original(model_res, loader_ctx);
+
+  auto& ms = acfa::GetMapShadowState();
+  if (ret == 0u || model_res < 0x10000u || model_res > 0xFFFFFE00u || t_pending_smds.empty() ||
+      ms.enable_all_map_shadows.load(std::memory_order_relaxed) == 0u) {
+    return ret;
+  }
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base) {
+    return ret;
+  }
+  rex::u8* base = frame->base;
+  const bool replace_sparse = ms.replace_sparse_retail_smd.load(std::memory_order_relaxed) != 0u;
+
+  bool injected_this_model = false;
+  bool injected_multibone = false;
+
+  for (rex::u32 state = 0u; state < 3u; ++state) {
+    const rex::u32 state_table =
+        rex::memory::load_and_swap<rex::u32>(base + model_res + (state + 8u) * 4u);
+    if (state_table < 0x10000u || state_table > 0xFFFFFE00u) {
+      continue;
+    }
+    for (rex::u32 lod = 0u; lod < 5u; ++lod) {
+      const rex::u32 lod_ptr = rex::memory::load_and_swap<rex::u32>(base + state_table + lod * 4u);
+      if (lod_ptr < 0x10000u || lod_ptr > 0xFFFFFE00u) {
+        continue;
+      }
+      const rex::u32 slot0_res = rex::memory::load_and_swap<rex::u32>(base + lod_ptr + 0u);
+      const rex::u32 slot3_res = rex::memory::load_and_swap<rex::u32>(base + lod_ptr + 12u);
+      if (slot0_res == 0u) {
+        continue;
+      }
+
+      auto it = t_pending_smds.find(slot0_res);
+      if (it == t_pending_smds.end()) {
+        continue;
+      }
+      const auto& synth = it->second.synth;
+
+      bool is_sparse_replacement = false;
+      if (slot3_res != 0u) {
+        if (!replace_sparse) {
+          continue;
+        }
+        uint32_t retail_tris = 0u;
+        if (!TryReadRetailSmd4TriCount(base, slot3_res, retail_tris)) {
+          continue;
+        }
+        // Only replace retail *_s.smd when it has < 85% of the FLVER0's opaque triangles.
+        if (synth.opaque_tri_count < 32u || retail_tris * 100u >= synth.opaque_tri_count * 85u) {
+          continue;
+        }
+        is_sparse_replacement = true;
+      }
+
+      // Allocate 128-byte SMD4 resource wrapper + temporary guest buffer on heap 0.
+      const rex::u32 heap0 = rex::ppc::HostToGuestCall<rex::u32>(&sub_821D0240, 0u);
+      if (heap0 == 0u) {
+        REXSYS_WARN("AcfaMapShadows: heap0 null");
+        ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
+        continue;
+      }
+      const rex::u32 smd_raw =
+          rex::ppc::HostToGuestCall<rex::u32>(&sub_821D05F8, heap0, 128u, 0u, 0u);
+      if (smd_raw == 0u) {
+        REXSYS_WARN("AcfaMapShadows: heap0 OOM allocating 128B smd_obj");
+        ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
+        continue;
+      }
+      const rex::u32 smd_obj = rex::ppc::HostToGuestCall<rex::u32>(&sub_8255B3F8, smd_raw);
+      if (smd_obj == 0u) {
+        rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_raw);
+        ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
+        continue;
+      }
+
+      const rex::u32 smd_size = static_cast<rex::u32>(synth.smd_bytes.size());
+      const rex::u32 smd_buf =
+          rex::ppc::HostToGuestCall<rex::u32>(&sub_821D0600, heap0, smd_size, 16u, 0u, 0u);
+      if (smd_buf == 0u) {
+        REXSYS_WARN("AcfaMapShadows: heap0 OOM allocating {}B smd_buf", smd_size);
+        rex::ppc::HostToGuestCall<void>(&sub_8255B540, smd_obj, 1u);
+        ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
+        continue;
+      }
+
+      std::memcpy(base + smd_buf, synth.smd_bytes.data(), smd_size);
+      const rex::u32 parse_ok =
+          rex::ppc::HostToGuestCall<rex::u32>(&sub_82720EF0, smd_obj + 16u, smd_buf, 0u, 0u);
+      rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_buf);
+
+      if ((parse_ok & 0xFFu) == 0u) {
+        REXSYS_WARN("AcfaMapShadows: sub_82720EF0 failed ({}B, {} meshes, {} bones)", smd_size,
+                    synth.mesh_count, synth.bone_count);
+        rex::ppc::HostToGuestCall<void>(&sub_8255B540, smd_obj, 1u);
+        ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
+        continue;
+      }
+
+      rex::ppc::HostToGuestCall<void>(&sub_825389C8, smd_obj);
+      // sub_825511F0 safely destroys any existing slot 3 before attaching smd_obj and
+      // copying the 8-byte mlb_entry from slot0_res + 4 (44B sub_82532BC8 wrapper).
+      rex::ppc::HostToGuestCall<void>(&sub_825511F0, lod_ptr, 3u, smd_obj, slot0_res + 4u);
+
+      // Copy slot 0 LOD distance -> slot 3 LOD distance on state 0 (matches sub_825529B0).
+      if (state == 0u && lod < 4u) {
+        const rex::u32 slot0_dist_off = (lod * 4u + 11u) * 4u;
+        const rex::u32 slot3_dist_off = (lod * 4u + 14u) * 4u;
+        const rex::f32 slot0_dist =
+            rex::memory::load_and_swap<rex::f32>(base + model_res + slot0_dist_off);
+        rex::memory::store_and_swap<rex::f32>(base + model_res + slot3_dist_off, slot0_dist);
+      }
+
+      injected_this_model = true;
+      if (synth.is_multibone) {
+        injected_multibone = true;
+      }
+      ms.synth_lods.fetch_add(1u, std::memory_order_relaxed);
+      ms.synth_meshes.fetch_add(synth.mesh_count, std::memory_order_relaxed);
+      ms.skipped_translucent_meshes.fetch_add(synth.skipped_translucent, std::memory_order_relaxed);
+      ms.skipped_skinned_meshes.fetch_add(synth.skipped_skinned, std::memory_order_relaxed);
+      if (is_sparse_replacement) {
+        ms.replaced_sparse_smds.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  if (injected_this_model) {
+    const uint32_t total_m = ms.synth_models.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (injected_multibone) {
+      ms.synth_multibone_models.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (total_m <= 5u || (total_m % 25u) == 0u) {
+      REXSYS_INFO(
+          "AcfaMapShadows: models={} lods={} meshes={} multibone={} sparse_rep={} fails={}",
+          total_m, ms.synth_lods.load(std::memory_order_relaxed),
+          ms.synth_meshes.load(std::memory_order_relaxed),
+          ms.synth_multibone_models.load(std::memory_order_relaxed),
+          ms.replaced_sparse_smds.load(std::memory_order_relaxed),
+          ms.synth_failures.load(std::memory_order_relaxed));
+    }
+  }
+  return ret;
 }
