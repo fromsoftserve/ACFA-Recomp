@@ -30,14 +30,16 @@ index b939047..c1427b3 100644
  
 diff --git a/include/rex/gpu/acfa_foundation_bridge.h b/include/rex/gpu/acfa_foundation_bridge.h
 new file mode 100644
-index 0000000..9394159
+index 0000000..7666975
 --- /dev/null
 +++ b/include/rex/gpu/acfa_foundation_bridge.h
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,792 @@
 +#pragma once
 +
 +#include <atomic>
++#include <cstddef>
 +#include <cstdint>
++#include <type_traits>
 +
 +namespace rex::gpu {
 +
@@ -149,6 +151,62 @@ index 0000000..9394159
 +      return "Unknown";
 +  }
 +}
++
++struct AcfaPixelProbeResult {
++  uint64_t seq = 0;
++  uint64_t frame_id = 0;
++  uint32_t px = 0;
++  uint32_t py = 0;
++  uint32_t depth_width = 0;
++  uint32_t depth_height = 0;
++  float u = 0.0f;
++  float v = 0.0f;
++  float linear_z = 0.0f;
++  float world_pos[3]{};
++  float world_normal[3]{};
++  float albedo[4]{};
++  uint32_t normal_class = 0;  // 0=empty, 1=native, 2=heuristic synth, 3=neural/override
++  uint8_t has_depth = 0;
++  uint8_t has_world_pos = 0;
++  uint8_t has_gbuf = 0;
++  uint8_t pad0 = 0;
++  bool valid = false;
++};
++
++struct AcfaShaderReloadStatus {
++  uint64_t seq = 0;
++  bool ok = false;
++  char slot[64]{};
++  char message[256]{};
++};
++
++struct AcfaPixelHistoryDraw {
++  uint32_t draw_id = 0;
++  uint32_t rt_w = 0;
++  uint32_t rt_h = 0;
++  uint32_t tf_mask = 0;
++  uint64_t vs_hash = 0;
++  uint64_t ps_hash = 0;
++  char bound_textures[96]{};
++};
++
++struct AcfaPixelHistoryResult {
++  static constexpr uint32_t kMaxHits = 12;
++  uint64_t seq = 0;
++  uint64_t frame_id = 0;
++  uint32_t px = 0;
++  uint32_t py = 0;
++  uint32_t total_sampled_draws = 0;
++  uint32_t hit_count = 0;
++  bool valid = false;
++  AcfaPixelHistoryDraw hits[kMaxHits]{};
++};
++
++using AcfaGpuCrashCallback = void (*)(uint32_t hresult, const char* summary, const char* dred_json);
++
++static_assert(std::is_trivially_copyable_v<AcfaPixelProbeResult>);
++static_assert(std::is_trivially_copyable_v<AcfaShaderReloadStatus>);
++static_assert(std::is_trivially_copyable_v<AcfaPixelHistoryResult>);
 +
 +struct AcfaFoundationBridge {
 +  static constexpr uint32_t kDebugViewCount = 30;
@@ -747,9 +805,25 @@ index 0000000..9394159
 +  std::atomic<uint32_t> synth_normal_neural_completed{0};
 +  std::atomic<uint32_t> synth_normal_neural_cached{0};
 +  std::atomic<float> synth_normal_neural_last_ms{0.0f};
++
++  // Workbench v2.0 Option A: 1-frame live draw/shader pixel history pick
++  std::atomic<uint64_t> pixel_history_req_seq{0};
++  std::atomic<float> pixel_history_req_u{0.5f};
++  std::atomic<float> pixel_history_req_v{0.5f};
++  std::atomic<uint64_t> pixel_history_seqlock{0};
++  AcfaPixelHistoryResult pixel_history_data{};
++
++  // Workbench v2.0 Option B: GPU TDR / DRED crash bundle callback
++  std::atomic<AcfaGpuCrashCallback> gpu_crash_cb{nullptr};
 +};
 +
 +using AcfaGetFoundationBridgeFn = AcfaFoundationBridge* (*)();
++using AcfaWorkbenchRequestPixelProbeFn = uint64_t (*)(float u, float v);
++using AcfaWorkbenchTryReadPixelProbeFn = bool (*)(AcfaPixelProbeResult* out);
++using AcfaWorkbenchSubmitShaderReloadFn = uint64_t (*)(const char* slot, const uint8_t* bytes,
++                                                       size_t size);
++using AcfaWorkbenchTryReadShaderReloadStatusFn = bool (*)(uint64_t target_seq,
++                                                          AcfaShaderReloadStatus* out);
 +
 +}  // namespace rex::gpu
 diff --git a/include/rex/gpu/graphics_system.h b/include/rex/gpu/graphics_system.h
@@ -2901,10 +2975,10 @@ index 0000000..e638235
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_render_foundation.cpp b/src/gpu/xenos/d3d12/acfa_render_foundation.cpp
 new file mode 100644
-index 0000000..80db61e
+index 0000000..bd6f2b4
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_render_foundation.cpp
-@@ -0,0 +1,12024 @@
+@@ -0,0 +1,12518 @@
 +#include "gpu/xenos/d3d12/acfa_render_foundation.h"
 +#include "gpu/xenos/d3d12/acfa_streamline.h"
 +#include "gpu/xenos/d3d12/acfa_fsr.h"
@@ -2918,6 +2992,7 @@ index 0000000..80db61e
 +#include <filesystem>
 +#include <fstream>
 +#include <iomanip>
++#include <mutex>
 +#include <sstream>
 +
 +#include <rex/logging/log_category.h>
@@ -3920,6 +3995,136 @@ index 0000000..80db61e
 +
 +extern "C" __declspec(dllexport) rex::gpu::AcfaFoundationBridge* AcfaGetFoundationBridge() {
 +  return &g_acfa_bridge;
++}
++
++namespace {
++
++struct AcfaWorkbenchState {
++  static constexpr size_t kMaxHotReloadShaderBytes = 262144;
++
++  std::atomic<uint64_t> pixel_probe_req_seq{0};
++  std::atomic<float> pixel_probe_req_u{0.5f};
++  std::atomic<float> pixel_probe_req_v{0.5f};
++
++  std::atomic<uint64_t> probe_seq{0};
++  AcfaPixelProbeResult probe_data{};
++
++  std::atomic<uint64_t> shader_reload_req_seq{0};
++  std::atomic<uint64_t> shader_reload_consumed_seq{0};
++  std::atomic<uint64_t> shader_reload_done_seq{0};
++
++  mutable std::mutex shader_reload_mtx;
++  uint64_t pending_shader_seq{0};
++  char pending_shader_slot[64]{};
++  std::vector<uint8_t> pending_shader_bytes;
++  AcfaShaderReloadStatus shader_reload_status{};
++
++  uint64_t RequestPixelProbe(float u, float v) noexcept {
++    pixel_probe_req_u.store(u, std::memory_order_relaxed);
++    pixel_probe_req_v.store(v, std::memory_order_relaxed);
++    return pixel_probe_req_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
++  }
++
++  void PublishPixelProbe(const AcfaPixelProbeResult& res) noexcept {
++    const uint64_t seq = probe_seq.load(std::memory_order_relaxed);
++    probe_seq.store(seq + 1, std::memory_order_release);
++    std::atomic_thread_fence(std::memory_order_release);
++    std::memcpy(&probe_data, &res, sizeof(res));
++    probe_seq.store(seq + 2, std::memory_order_release);
++  }
++
++  bool TryReadPixelProbe(AcfaPixelProbeResult& out) const noexcept {
++    for (int attempt = 0; attempt < 4; ++attempt) {
++      const uint64_t seq1 = probe_seq.load(std::memory_order_acquire);
++      if (seq1 == 0 || (seq1 & 1u) != 0) {
++        continue;
++      }
++      std::memcpy(&out, &probe_data, sizeof(out));
++      std::atomic_thread_fence(std::memory_order_acquire);
++      const uint64_t seq2 = probe_seq.load(std::memory_order_acquire);
++      if (seq1 == seq2) {
++        return out.valid;
++      }
++    }
++    return false;
++  }
++
++  bool HasPendingShaderReload() const noexcept {
++    const uint64_t req = shader_reload_req_seq.load(std::memory_order_acquire);
++    return req != 0 && req != shader_reload_consumed_seq.load(std::memory_order_relaxed);
++  }
++
++  uint64_t SubmitShaderReload(const char* slot, const uint8_t* bytes, size_t size) {
++    if (!slot || !bytes || size == 0 || size > kMaxHotReloadShaderBytes) {
++      return 0;
++    }
++    std::lock_guard<std::mutex> lk(shader_reload_mtx);
++    std::memset(pending_shader_slot, 0, sizeof(pending_shader_slot));
++    const size_t slen = std::strlen(slot);
++    const size_t clen =
++        (slen < sizeof(pending_shader_slot) - 1) ? slen : (sizeof(pending_shader_slot) - 1);
++    std::memcpy(pending_shader_slot, slot, clen);
++    pending_shader_bytes.assign(bytes, bytes + size);
++    const uint64_t next = shader_reload_req_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
++    pending_shader_seq = next;
++    return next;
++  }
++
++  bool ConsumeShaderReload(uint64_t& out_seq, char (&out_slot)[64],
++                           std::vector<uint8_t>& out_bytes) {
++    if (!HasPendingShaderReload()) {
++      return false;
++    }
++    std::lock_guard<std::mutex> lk(shader_reload_mtx);
++    if (pending_shader_seq == 0 || pending_shader_bytes.empty()) {
++      return false;
++    }
++    out_seq = pending_shader_seq;
++    std::memcpy(out_slot, pending_shader_slot, sizeof(out_slot));
++    out_bytes = std::move(pending_shader_bytes);
++    pending_shader_bytes.clear();
++    shader_reload_consumed_seq.store(pending_shader_seq, std::memory_order_release);
++    return true;
++  }
++
++  void PublishShaderReloadStatus(const AcfaShaderReloadStatus& st) {
++    std::lock_guard<std::mutex> lk(shader_reload_mtx);
++    shader_reload_status = st;
++    shader_reload_done_seq.store(st.seq, std::memory_order_release);
++  }
++
++  bool TryReadShaderReloadStatus(uint64_t target_seq, AcfaShaderReloadStatus& out) const {
++    if (shader_reload_done_seq.load(std::memory_order_acquire) < target_seq) {
++      return false;
++    }
++    std::lock_guard<std::mutex> lk(shader_reload_mtx);
++    out = shader_reload_status;
++    return out.seq >= target_seq;
++  }
++};
++
++AcfaWorkbenchState g_acfa_workbench;
++
++}  // namespace
++
++extern "C" __declspec(dllexport) uint64_t AcfaWorkbenchRequestPixelProbe(float u, float v) {
++  return g_acfa_workbench.RequestPixelProbe(u, v);
++}
++
++extern "C" __declspec(dllexport) bool AcfaWorkbenchTryReadPixelProbe(
++    rex::gpu::AcfaPixelProbeResult* out) {
++  return out ? g_acfa_workbench.TryReadPixelProbe(*out) : false;
++}
++
++extern "C" __declspec(dllexport) uint64_t AcfaWorkbenchSubmitShaderReload(const char* slot,
++                                                                          const uint8_t* bytes,
++                                                                          size_t size) {
++  return g_acfa_workbench.SubmitShaderReload(slot, bytes, size);
++}
++
++extern "C" __declspec(dllexport) bool AcfaWorkbenchTryReadShaderReloadStatus(
++    uint64_t target_seq, rex::gpu::AcfaShaderReloadStatus* out) {
++  return out ? g_acfa_workbench.TryReadShaderReloadStatus(target_seq, *out) : false;
 +}
 +
 +bool AcfaRenderFoundation::Initialize(D3D12CommandProcessor& cp) {
@@ -6233,6 +6438,10 @@ index 0000000..80db61e
 +
 +void AcfaRenderFoundation::Shutdown() {
 +  g_acfa_bridge.foundation_active.store(0, std::memory_order_relaxed);
++  pixel_probe_readback_buf_.Reset();
++  probe_in_flight_ = false;
++  probe_pending_seq_ = 0;
++  probe_pending_submission_ = 0;
 +  ReleaseSharpenResources();
 +  ReleaseImageGradeResources();
 +  ReleaseVolFogResources();
@@ -13800,10 +14009,367 @@ index 0000000..80db61e
 +  capture_pre_vfx_and_maybe_aa(final_out_res, final_out_state, cur_tex_state);
 +}
 +
++bool AcfaRenderFoundation::HasPendingPixelProbe() const noexcept {
++  if (probe_in_flight_) {
++    return false;
++  }
++  const u64 req = g_acfa_workbench.pixel_probe_req_seq.load(std::memory_order_acquire);
++  return req != 0 && req != probe_last_issued_seq_;
++}
++
++bool AcfaRenderFoundation::EnsurePixelProbeReadbackBuffer(D3D12CommandProcessor& cp) {
++  if (pixel_probe_readback_buf_) {
++    return true;
++  }
++  ID3D12Device* device = cp.GetD3D12Provider().GetDevice();
++  if (!device) {
++    return false;
++  }
++  D3D12_RESOURCE_DESC desc = {};
++  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++  desc.Width = 1536;  // 0: LinearZ (R32F), 512: GbufNormal (R10G10B10A2), 1024: GbufAlbedo (R8G8B8A8)
++  desc.Height = 1;
++  desc.DepthOrArraySize = 1;
++  desc.MipLevels = 1;
++  desc.Format = DXGI_FORMAT_UNKNOWN;
++  desc.SampleDesc.Count = 1;
++  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++  desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++  const HRESULT hr = device->CreateCommittedResource(
++      &gpu::d3d12::objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &desc,
++      D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++      IID_PPV_ARGS(pixel_probe_readback_buf_.ReleaseAndGetAddressOf()));
++  if (FAILED(hr) || !pixel_probe_readback_buf_) {
++    return false;
++  }
++  pixel_probe_readback_buf_->SetName(L"ACFA Foundation PixelProbe Readback");
++  return true;
++}
++
++void AcfaRenderFoundation::ProcessPendingShaderReload(D3D12CommandProcessor& cp) {
++  if (!g_acfa_workbench.HasPendingShaderReload()) {
++    return;
++  }
++  uint64_t seq = 0;
++  char slot[64] = {};
++  std::vector<uint8_t> bytes;
++  if (!g_acfa_workbench.ConsumeShaderReload(seq, slot, bytes)) {
++    return;
++  }
++  const size_t sz = bytes.size();
++
++  AcfaShaderReloadStatus st = {};
++  st.seq = seq;
++  const size_t slen = std::strlen(slot);
++  const size_t clen = (slen < sizeof(st.slot) - 1) ? slen : (sizeof(st.slot) - 1);
++  std::memcpy(st.slot, slot, clen);
++
++  struct SlotEntry {
++    const char* name;
++    ID3D12RootSignature* rs;
++    Microsoft::WRL::ComPtr<ID3D12PipelineState>* pso;
++  };
++  // IMPORTANT: Never use unary `&` on Microsoft::WRL::ComPtr! ComPtr::operator&() calls
++  // ReleaseAndGetAddressOf(), which would immediately Release() and null every PSO in the table.
++  // Always use std::addressof(...) to obtain a ComPtr<T>* safely.
++  const SlotEntry kSlots[] = {
++      {"acfa_debug_view_cs", debug_view_root_signature_.Get(), std::addressof(debug_view_pso_)},
++      {"acfa_linear_z_hiz_cs", linear_z_hiz_rs_.Get(), std::addressof(linear_z_hiz_pso_)},
++      {"acfa_gtao_trace_cs", gtao_trace_rs_.Get(), std::addressof(gtao_trace_pso_)},
++      {"acfa_gtao_trace_gi_cs", gtao_trace_gi_rs_.Get(), std::addressof(gtao_trace_gi_pso_)},
++      {"acfa_gtao_blur_cs", gtao_blur_rs_.Get(), std::addressof(gtao_blur_pso_)},
++      {"acfa_gtao_blur_v_cs", gtao_blur_rs_.Get(), std::addressof(gtao_blur_v_pso_)},
++      {"acfa_gtao_composite_cs", gtao_composite_rs_.Get(), std::addressof(gtao_composite_pso_)},
++      {"acfa_gtao_composite_inplace_cs", gtao_composite_inplace_rs_.Get(), std::addressof(gtao_composite_inplace_pso_)},
++      {"acfa_contact_shadow_cs", contact_shadow_rs_.Get(), std::addressof(contact_shadow_pso_)},
++      {"acfa_gi_inject_cs", gi_inject_rs_.Get(), std::addressof(gi_inject_pso_)},
++      {"acfa_gi_csm_seed_cs", gi_csm_seed_rs_.Get(), std::addressof(gi_csm_seed_pso_)},
++      {"acfa_gi_hash_resolve_cs", gi_hash_resolve_rs_.Get(), std::addressof(gi_hash_resolve_pso_)},
++      {"acfa_gi_gather_cs", gi_gather_rs_.Get(), std::addressof(gi_gather_pso_)},
++      {"acfa_gi_temporal_cs", gi_temporal_rs_.Get(), std::addressof(gi_temporal_pso_)},
++      {"acfa_gi_blur_h_cs", gi_blur_rs_.Get(), std::addressof(gi_blur_h_pso_)},
++      {"acfa_gi_blur_v_cs", gi_blur_rs_.Get(), std::addressof(gi_blur_v_pso_)},
++      {"acfa_volfog_inject_cs", volfog_inject_rs_.Get(), std::addressof(volfog_inject_pso_)},
++      {"acfa_volfog_integrate_cs", volfog_integrate_rs_.Get(), std::addressof(volfog_integrate_pso_)},
++      {"acfa_volfog_composite_cs", volfog_composite_rs_.Get(), std::addressof(volfog_composite_pso_)},
++      {"acfa_froxel_inject_cs", froxel_inject_rs_.Get(), std::addressof(froxel_inject_pso_)},
++      {"acfa_froxel_integrate_cs", froxel_integrate_rs_.Get(), std::addressof(froxel_integrate_pso_)},
++      {"acfa_froxel_sample_cs", froxel_sample_rs_.Get(), std::addressof(froxel_sample_pso_)},
++      {"acfa_image_grade_cs", image_grade_rs_.Get(), std::addressof(image_grade_pso_)},
++      {"acfa_image_grade_inplace_cs", image_grade_inplace_rs_.Get(), std::addressof(image_grade_inplace_pso_)},
++      {"acfa_sharpen_cas_cs", sharpen_rs_.Get(), std::addressof(sharpen_cas_pso_)},
++      {"acfa_sharpen_intelligent_cs", sharpen_rs_.Get(), std::addressof(sharpen_intelligent_pso_)},
++      {"acfa_shadow_mask_cs", shadow_mask_rs_.Get(), std::addressof(shadow_mask_pso_)},
++      {"acfa_rubicon_aa_prep_cs", rubicon_aa_prep_rs_.Get(), std::addressof(rubicon_aa_prep_pso_)},
++      {"acfa_rubicon_aa_resolve_cs", rubicon_aa_resolve_rs_.Get(), std::addressof(rubicon_aa_resolve_pso_)},
++      {"acfa_smaa_edges_cs", smaa_edges_rs_.Get(), std::addressof(smaa_edges_pso_)},
++      {"acfa_smaa_weights_cs", smaa_weights_rs_.Get(), std::addressof(smaa_weights_pso_)},
++      {"acfa_smaa_blend_cs", smaa_blend_rs_.Get(), std::addressof(smaa_blend_pso_)},
++  };
++
++  ID3D12Device* device = cp.GetD3D12Provider().GetDevice();
++  ID3D12RootSignature* target_rs = nullptr;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState>* target_pso = nullptr;
++  for (const auto& e : kSlots) {
++    if (std::strcmp(slot, e.name) == 0) {
++      target_rs = e.rs;
++      target_pso = e.pso;
++      break;
++    }
++  }
++
++  if (!device || !target_rs || !target_pso) {
++    st.ok = false;
++    std::snprintf(st.message, sizeof(st.message), "Unknown or uninitialized ACFA shader slot '%s'", slot);
++    g_acfa_workbench.PublishShaderReloadStatus(st);
++    return;
++  }
++
++  ID3D12PipelineState* raw_pso =
++      gpu::d3d12::objects::CreateComputePipeline(device, bytes.data(), sz, target_rs);
++  if (!raw_pso) {
++    st.ok = false;
++    std::snprintf(st.message, sizeof(st.message), "CreateComputePipeline failed for '%s' (%zu bytes)",
++                  slot, sz);
++    g_acfa_workbench.PublishShaderReloadStatus(st);
++    return;
++  }
++  if (*target_pso) {
++    retired_resources_.push_back({cp.GetCurrentSubmission(), std::move(*target_pso)});
++  }
++  target_pso->Attach(raw_pso);
++  st.ok = true;
++  std::snprintf(st.message, sizeof(st.message), "Hot-reloaded '%s' (%zu bytes) on frame %llu",
++                slot, sz, static_cast<unsigned long long>(frame_index_));
++  REXGPU_INFO("AcfaRenderFoundation: {}", st.message);
++  g_acfa_workbench.PublishShaderReloadStatus(st);
++}
++
++void AcfaRenderFoundation::PollCompletedPixelProbe(D3D12CommandProcessor& cp) {
++  if (!probe_in_flight_ || !pixel_probe_readback_buf_) {
++    return;
++  }
++  if (cp.GetCompletedSubmission() < probe_pending_submission_) {
++    return;
++  }
++  probe_in_flight_ = false;
++
++  D3D12_RANGE read_range = {0, 1536};
++  void* mapped = nullptr;
++  if (FAILED(pixel_probe_readback_buf_->Map(0, &read_range, &mapped)) || !mapped) {
++    return;
++  }
++  f32 lin_z = 65000.0f;
++  u32 packed_norm = 0u;
++  u8 albedo_rgba[4] = {};
++  if (probe_has_depth_) {
++    std::memcpy(&lin_z, mapped, sizeof(lin_z));
++  }
++  if (probe_has_gbuf_) {
++    std::memcpy(&packed_norm, static_cast<const u8*>(mapped) + 512, sizeof(packed_norm));
++    std::memcpy(albedo_rgba, static_cast<const u8*>(mapped) + 1024, sizeof(albedo_rgba));
++  }
++  D3D12_RANGE write_range = {0, 0};
++  pixel_probe_readback_buf_->Unmap(0, &write_range);
++
++  AcfaPixelProbeResult res = {};
++  res.seq = probe_pending_seq_;
++  res.frame_id = frame_index_;
++  res.px = probe_px_;
++  res.py = probe_py_;
++  res.depth_width = probe_w_;
++  res.depth_height = probe_h_;
++  res.u = probe_u_;
++  res.v = probe_v_;
++  res.linear_z = lin_z;
++  res.has_depth = probe_has_depth_ ? 1u : 0u;
++
++  if (probe_has_gbuf_) {
++    res.has_gbuf = 1u;
++    const u32 alpha2 = (packed_norm >> 30u) & 3u;
++    res.normal_class = alpha2;
++    if (alpha2 != 0u) {
++      f32 nx = (static_cast<f32>(packed_norm & 0x3FFu) / 1023.0f) * 2.0f - 1.0f;
++      f32 ny = (static_cast<f32>((packed_norm >> 10u) & 0x3FFu) / 1023.0f) * 2.0f - 1.0f;
++      f32 nz = (static_cast<f32>((packed_norm >> 20u) & 0x3FFu) / 1023.0f) * 2.0f - 1.0f;
++      const f32 len = std::sqrt(nx * nx + ny * ny + nz * nz);
++      if (len > 1e-4f) {
++        nx /= len;
++        ny /= len;
++        nz /= len;
++      }
++      res.world_normal[0] = nx;
++      res.world_normal[1] = ny;
++      res.world_normal[2] = nz;
++    }
++    for (int i = 0; i < 4; ++i) {
++      res.albedo[i] = static_cast<f32>(albedo_rgba[i]) / 255.0f;
++    }
++  }
++
++  if (probe_has_depth_ && probe_has_inv_vp_ && std::isfinite(lin_z) && lin_z > 1e-4f &&
++      lin_z < 60000.0f) {
++    const f32 dn = std::max(probe_near_, 1e-4f);
++    const f32 df = std::max(probe_far_, dn + 1.0f);
++    const f32 raw_z = probe_is_reversed_z_
++                          ? std::clamp(((dn * df) / lin_z - dn) / (df - dn), 0.0f, 1.0f)
++                          : std::clamp((df - (dn * df) / lin_z) / (df - dn), 0.0f, 1.0f);
++    const f32 clip_x = probe_u_ * 2.0f - 1.0f;
++    const f32 clip_y = 1.0f - probe_v_ * 2.0f;
++    const f32 clip_z = raw_z;
++    f32 wh[4] = {};
++    for (int r = 0; r < 4; ++r) {
++      wh[r] = probe_inv_vp_[r * 4 + 0] * clip_x + probe_inv_vp_[r * 4 + 1] * clip_y +
++              probe_inv_vp_[r * 4 + 2] * clip_z + probe_inv_vp_[r * 4 + 3];
++    }
++    if (std::isfinite(wh[3]) && std::fabs(wh[3]) > 1e-6f) {
++      res.world_pos[0] = wh[0] / wh[3];
++      res.world_pos[1] = wh[1] / wh[3];
++      res.world_pos[2] = wh[2] / wh[3];
++      res.has_world_pos = 1u;
++    }
++  }
++  res.valid = true;
++  g_acfa_workbench.PublishPixelProbe(res);
++}
++
++void AcfaRenderFoundation::IssuePixelProbeIfPending(D3D12CommandProcessor& cp, bool is_reversed_z,
++                                                    const std::array<float, 16>& active_inv_vp,
++                                                    bool has_valid_matrix) {
++  if (!HasPendingPixelProbe()) {
++    return;
++  }
++  const bool have_linz = linear_z_built_this_frame_ && linear_z_hiz_tex_ && linear_z_hiz_w_ > 0 &&
++                         linear_z_hiz_h_ > 0;
++  const bool have_gbuf = gbuf_valid_this_frame_ && gbuf_normal_tex_ && gbuf_albedo_tex_ &&
++                         gbuf_full_w_ > 0 && gbuf_full_h_ > 0;
++  if (!have_linz && !have_gbuf) {
++    return;
++  }
++  if (!EnsurePixelProbeReadbackBuffer(cp)) {
++    return;
++  }
++
++  const u64 req_seq = g_acfa_workbench.pixel_probe_req_seq.load(std::memory_order_acquire);
++  const f32 req_u = std::clamp(g_acfa_workbench.pixel_probe_req_u.load(std::memory_order_relaxed), 0.0f, 1.0f);
++  const f32 req_v = std::clamp(g_acfa_workbench.pixel_probe_req_v.load(std::memory_order_relaxed), 0.0f, 1.0f);
++
++  const u32 ref_w = have_linz ? linear_z_hiz_w_ : gbuf_full_w_;
++  const u32 ref_h = have_linz ? linear_z_hiz_h_ : gbuf_full_h_;
++  const u32 ref_px = std::min(static_cast<u32>(req_u * static_cast<f32>(ref_w)), ref_w - 1u);
++  const u32 ref_py = std::min(static_cast<u32>(req_v * static_cast<f32>(ref_h)), ref_h - 1u);
++
++  const D3D12_RESOURCE_STATES prev_linz_state = linear_z_hiz_state_;
++  const D3D12_RESOURCE_STATES prev_norm_state = gbuf_normal_tex_state_;
++  const D3D12_RESOURCE_STATES prev_alb_state = gbuf_albedo_tex_state_;
++
++  if (have_linz && linear_z_hiz_state_ != D3D12_RESOURCE_STATE_COPY_SOURCE) {
++    cp.PushTransitionBarrier(linear_z_hiz_tex_.Get(), linear_z_hiz_state_,
++                             D3D12_RESOURCE_STATE_COPY_SOURCE);
++    linear_z_hiz_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
++  }
++  if (have_gbuf) {
++    if (gbuf_normal_tex_state_ != D3D12_RESOURCE_STATE_COPY_SOURCE) {
++      cp.PushTransitionBarrier(gbuf_normal_tex_.Get(), gbuf_normal_tex_state_,
++                               D3D12_RESOURCE_STATE_COPY_SOURCE);
++      gbuf_normal_tex_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    }
++    if (gbuf_albedo_tex_state_ != D3D12_RESOURCE_STATE_COPY_SOURCE) {
++      cp.PushTransitionBarrier(gbuf_albedo_tex_.Get(), gbuf_albedo_tex_state_,
++                               D3D12_RESOURCE_STATE_COPY_SOURCE);
++      gbuf_albedo_tex_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    }
++  }
++  cp.SubmitBarriers();
++
++  auto& cmd = cp.GetDeferredCommandList();
++  D3D12_TEXTURE_COPY_LOCATION src_loc = {};
++  src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  src_loc.SubresourceIndex = 0;
++
++  D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
++  dst_loc.pResource = pixel_probe_readback_buf_.Get();
++  dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++  dst_loc.PlacedFootprint.Footprint.Width = 1;
++  dst_loc.PlacedFootprint.Footprint.Height = 1;
++  dst_loc.PlacedFootprint.Footprint.Depth = 1;
++  dst_loc.PlacedFootprint.Footprint.RowPitch = 256;
++
++  if (have_linz) {
++    const u32 px = std::min(static_cast<u32>(req_u * static_cast<f32>(linear_z_hiz_w_)),
++                            linear_z_hiz_w_ - 1u);
++    const u32 py = std::min(static_cast<u32>(req_v * static_cast<f32>(linear_z_hiz_h_)),
++                            linear_z_hiz_h_ - 1u);
++    D3D12_BOX box = {px, py, 0, px + 1u, py + 1u, 1};
++    src_loc.pResource = linear_z_hiz_tex_.Get();
++    dst_loc.PlacedFootprint.Offset = 0;
++    dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
++    cmd.D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
++  }
++  if (have_gbuf) {
++    const u32 gx = std::min(static_cast<u32>(req_u * static_cast<f32>(gbuf_full_w_)),
++                            gbuf_full_w_ - 1u);
++    const u32 gy = std::min(static_cast<u32>(req_v * static_cast<f32>(gbuf_full_h_)),
++                            gbuf_full_h_ - 1u);
++    D3D12_BOX gbox = {gx, gy, 0, gx + 1u, gy + 1u, 1};
++    src_loc.pResource = gbuf_normal_tex_.Get();
++    dst_loc.PlacedFootprint.Offset = 512;
++    dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
++    cmd.D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &gbox);
++
++    src_loc.pResource = gbuf_albedo_tex_.Get();
++    dst_loc.PlacedFootprint.Offset = 1024;
++    dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    cmd.D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &gbox);
++  }
++
++  // Restore original resource states cleanly.
++  if (have_linz && linear_z_hiz_state_ != prev_linz_state) {
++    cp.PushTransitionBarrier(linear_z_hiz_tex_.Get(), linear_z_hiz_state_, prev_linz_state);
++    linear_z_hiz_state_ = prev_linz_state;
++  }
++  if (have_gbuf) {
++    if (gbuf_normal_tex_state_ != prev_norm_state) {
++      cp.PushTransitionBarrier(gbuf_normal_tex_.Get(), gbuf_normal_tex_state_, prev_norm_state);
++      gbuf_normal_tex_state_ = prev_norm_state;
++    }
++    if (gbuf_albedo_tex_state_ != prev_alb_state) {
++      cp.PushTransitionBarrier(gbuf_albedo_tex_.Get(), gbuf_albedo_tex_state_, prev_alb_state);
++      gbuf_albedo_tex_state_ = prev_alb_state;
++    }
++  }
++  cp.SubmitBarriers();
++
++  const bool auto_planes = g_acfa_bridge.auto_camera_planes.load(std::memory_order_relaxed) != 0u;
++  probe_in_flight_ = true;
++  probe_pending_seq_ = req_seq;
++  probe_last_issued_seq_ = req_seq;
++  probe_pending_submission_ = cp.GetCurrentSubmission();
++  probe_px_ = ref_px;
++  probe_py_ = ref_py;
++  probe_w_ = ref_w;
++  probe_h_ = ref_h;
++  probe_u_ = (static_cast<f32>(ref_px) + 0.5f) / static_cast<f32>(ref_w);
++  probe_v_ = (static_cast<f32>(ref_py) + 0.5f) / static_cast<f32>(ref_h);
++  probe_near_ = (auto_planes && camera_pair_locked_)
++                    ? locked_auto_near_
++                    : g_acfa_bridge.depth_near.load(std::memory_order_relaxed);
++  probe_far_ = (auto_planes && camera_pair_locked_)
++                   ? locked_auto_far_
++                   : g_acfa_bridge.depth_far.load(std::memory_order_relaxed);
++  probe_is_reversed_z_ = is_reversed_z;
++  probe_has_depth_ = have_linz;
++  probe_has_gbuf_ = have_gbuf;
++  probe_has_inv_vp_ = has_valid_matrix;
++  probe_inv_vp_ = active_inv_vp;
++}
++
 +void AcfaRenderFoundation::OnSwapComposite(D3D12CommandProcessor& cp,
 +                                           D3D12TextureCache& texture_cache,
 +                                           ID3D12Resource* guest_output_resource,
 +                                           u32 guest_output_width, u32 guest_output_height) {
++  ProcessPendingShaderReload(cp);
++  PollCompletedPixelProbe(cp);
 +  (void)EnsureWorldCameraLocked();
 +  const u32 total_z_votes = reversed_z_votes_ + standard_z_votes_;
 +  if (scene_depth_.valid && total_z_votes >= 4u) {
@@ -13833,7 +14399,7 @@ index 0000000..80db61e
 +  }
 +
 +  const u32 debug_view = g_acfa_bridge.debug_view.load(std::memory_order_relaxed);
-+  const bool need_vp_swap = (debug_view != 0 || dumping_this_frame_);
++  const bool need_vp_swap = (debug_view != 0 || dumping_this_frame_ || HasPendingPixelProbe());
 +
 +  // Select active matrix candidate (skip Invert4x4 when debug_view == 0 & !dumping,
 +  // and NEVER wipe current_view_proj_ already locked by RunRubiconSrPrepPass!).
@@ -13859,6 +14425,8 @@ index 0000000..80db61e
 +      has_current_view_proj_ = true;
 +    }
 +  }
++
++  IssuePixelProbeIfPending(cp, is_reversed_z, active_inv_vp, has_valid_matrix);
 +
 +  // Publish telemetry
 +  g_acfa_bridge.frame_index.store(frame_index_, std::memory_order_relaxed);
@@ -14931,10 +15499,10 @@ index 0000000..80db61e
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_render_foundation.h b/src/gpu/xenos/d3d12/acfa_render_foundation.h
 new file mode 100644
-index 0000000..b3a6f9c
+index 0000000..a81675b
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_render_foundation.h
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,897 @@
 +#pragma once
 +
 +#include <array>
@@ -15245,6 +15813,12 @@ index 0000000..b3a6f9c
 +                         D3D12_RESOURCE_STATES* output_override_state = nullptr);
 +  bool EnsureSharpenResources(D3D12CommandProcessor& cp, u32 width, u32 height);
 +  void ReleaseSharpenResources();
++  bool HasPendingPixelProbe() const noexcept;
++  bool EnsurePixelProbeReadbackBuffer(D3D12CommandProcessor& cp);
++  void ProcessPendingShaderReload(D3D12CommandProcessor& cp);
++  void PollCompletedPixelProbe(D3D12CommandProcessor& cp);
++  void IssuePixelProbeIfPending(D3D12CommandProcessor& cp, bool is_reversed_z,
++                                const std::array<float, 16>& active_inv_vp, bool has_valid_matrix);
 +  void RunSharpenPass(D3D12CommandProcessor& cp, ID3D12Resource* guest_output_resource,
 +                      u32 width, u32 height, bool skip_src_copy = false);
 +  bool RunVolumetricFogPass(D3D12CommandProcessor& cp, D3D12TextureCache& texture_cache,
@@ -15632,6 +16206,26 @@ index 0000000..b3a6f9c
 +  u32 sharpen_active_mode_ = 0;
 +
 +  std::vector<RetiredResource> retired_resources_;
++
++  // FSS GPU Workbench on-demand 1-pixel readback (LinearZ + GBuffer Normal + GBuffer Albedo)
++  Microsoft::WRL::ComPtr<ID3D12Resource> pixel_probe_readback_buf_;
++  bool probe_in_flight_ = false;
++  u64 probe_pending_seq_ = 0;
++  u64 probe_last_issued_seq_ = 0;
++  u64 probe_pending_submission_ = 0;
++  u32 probe_px_ = 0;
++  u32 probe_py_ = 0;
++  u32 probe_w_ = 0;
++  u32 probe_h_ = 0;
++  f32 probe_u_ = 0.5f;
++  f32 probe_v_ = 0.5f;
++  f32 probe_near_ = 1.0f;
++  f32 probe_far_ = 10000.0f;
++  bool probe_is_reversed_z_ = true;
++  bool probe_has_depth_ = false;
++  bool probe_has_gbuf_ = false;
++  bool probe_has_inv_vp_ = false;
++  std::array<float, 16> probe_inv_vp_{};
 +
 +  bool in_gtao_hook_ = false;
 +  bool post_applied_this_frame_ = false;
@@ -37365,7 +37959,7 @@ index 0000000..b9843f0
 +
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
-index 73cab1f..998c7e6 100644
+index 73cab1f..9669c27 100644
 --- a/src/gpu/xenos/d3d12/command_processor.cpp
 +++ b/src/gpu/xenos/d3d12/command_processor.cpp
 @@ -11,6 +11,7 @@
@@ -37702,9 +38296,9 @@ index 73cab1f..998c7e6 100644
 -    root_signature_bindless_desc.pStaticSamplers = nullptr;
 +    D3D12_STATIC_SAMPLER_DESC acfa_shadow_cmp_sampler = {};
 +    acfa_shadow_cmp_sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
-+    acfa_shadow_cmp_sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-+    acfa_shadow_cmp_sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-+    acfa_shadow_cmp_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    acfa_shadow_cmp_sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
++    acfa_shadow_cmp_sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
++    acfa_shadow_cmp_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
 +    acfa_shadow_cmp_sampler.MipLODBias = 0.0f;
 +    acfa_shadow_cmp_sampler.MaxAnisotropy = 1;
 +    acfa_shadow_cmp_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
@@ -37795,7 +38389,7 @@ index 73cab1f..998c7e6 100644
  
    std::memset(&system_constants_, 0, sizeof(system_constants_));
  
-@@ -1533,12 +1680,15 @@ bool D3D12CommandProcessor::SetupContext() {
+@@ -1533,12 +1680,16 @@ bool D3D12CommandProcessor::SetupContext() {
  
  void D3D12CommandProcessor::ShutdownContext() {
    window_title_state_.store(0, std::memory_order_release);
@@ -37808,10 +38402,11 @@ index 73cab1f..998c7e6 100644
    ShutdownGPUTiming();
  #endif
 +  ShutdownAcfaGpuTiming();
++  ShutdownPixelHistory();
  
    gpu::d3d12::objects::ReleaseAndNull(readback_buffer_);
    readback_buffer_size_ = 0;
-@@ -1590,9 +1740,16 @@ void D3D12CommandProcessor::ShutdownContext() {
+@@ -1590,9 +1741,16 @@ void D3D12CommandProcessor::ShutdownContext() {
    fxaa_source_texture_submission_ = 0;
    fxaa_source_texture_.Reset();
  
@@ -37828,7 +38423,7 @@ index 73cab1f..998c7e6 100644
    resolve_downscale_pipeline_.Reset();
    resolve_downscale_root_signature_.Reset();
  
-@@ -1642,7 +1799,20 @@ void D3D12CommandProcessor::ShutdownContext() {
+@@ -1642,7 +1800,20 @@ void D3D12CommandProcessor::ShutdownContext() {
  
    shared_memory_.reset();
  
@@ -37850,7 +38445,7 @@ index 73cab1f..998c7e6 100644
    gpu::d3d12::objects::ReleaseAndNull(command_list_1_);
    gpu::d3d12::objects::ReleaseAndNull(command_list_);
    ClearCommandAllocatorCache();
-@@ -1667,7 +1837,7 @@ void D3D12CommandProcessor::ShutdownContext() {
+@@ -1667,7 +1838,7 @@ void D3D12CommandProcessor::ShutdownContext() {
      fence_completion_event_ = nullptr;
    }
  
@@ -37859,7 +38454,7 @@ index 73cab1f..998c7e6 100644
  
    CommandProcessor::ShutdownContext();
  }
-@@ -1699,9 +1869,14 @@ void D3D12CommandProcessor::WriteRegister(u32 index, u32 value) {
+@@ -1699,9 +1870,14 @@ void D3D12CommandProcessor::WriteRegister(u32 index, u32 value) {
    } else if (index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) &&
               index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_31_5)) {
      cbuffer_binding_fetch_.up_to_date = false;
@@ -37876,7 +38471,7 @@ index 73cab1f..998c7e6 100644
      }
      InvalidateVertexBufferResidency(
          (index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)) / 2);
-@@ -1782,8 +1957,12 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
+@@ -1782,8 +1958,12 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
          start_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0);
      u32 last_fetch_dword =
          end_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0);
@@ -37890,7 +38485,7 @@ index 73cab1f..998c7e6 100644
      }
      InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
      return;
-@@ -1803,6 +1982,7 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+@@ -1803,6 +1983,7 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
  void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                        u32 frontbuffer_height) {
    REX_PROFILE_SCOPE("gpu");
@@ -37898,7 +38493,7 @@ index 73cab1f..998c7e6 100644
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
-@@ -1889,16 +2069,42 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -1889,16 +2070,42 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
    u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
    TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
  
@@ -37945,7 +38540,7 @@ index 73cab1f..998c7e6 100644
          if (use_fxaa) {
            if (fxaa_source_texture_) {
              D3D12_RESOURCE_DESC fxaa_source_texture_desc = fxaa_source_texture_->GetDesc();
-@@ -1975,7 +2181,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -1975,7 +2182,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                                  D3D12_RESOURCE_STATE_COPY_DEST);
            gamma_ramp_buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
            SubmitBarriers();
@@ -37954,7 +38549,7 @@ index 73cab1f..998c7e6 100644
                gamma_ramp_buffer_.Get(), gamma_ramp_offset_bytes, gamma_ramp_upload_buffer_.Get(),
                gamma_ramp_upload_offset_bytes, gamma_ramp_size_bytes);
            (use_pwl_gamma_ramp ? gamma_ramp_pwl_up_to_date_
-@@ -2006,15 +2212,25 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2006,15 +2213,25 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
            fxaa_source_texture_submission_ = submission_current_;
          }
  
@@ -37983,7 +38578,7 @@ index 73cab1f..998c7e6 100644
          // apply_gamma_dest must return to apply_gamma_dest_initial_state on every failure path.
          D3D12_UNORDERED_ACCESS_VIEW_DESC apply_gamma_dest_uav_desc;
          apply_gamma_dest_uav_desc.Format =
-@@ -2032,19 +2248,19 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2032,19 +2249,19 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
          gamma_ramp_buffer_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
  
@@ -38008,7 +38603,7 @@ index 73cab1f..998c7e6 100644
              static_cast<UINT>(ApplyGammaRootParameter::kRamp),
              apply_gamma_descriptor_gamma_ramp.second);
          ID3D12PipelineState* apply_gamma_pipeline;
-@@ -2059,9 +2275,70 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2059,9 +2276,70 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
          SubmitBarriers();
          u32 group_count_x = (guest_output_width + 15) / 16;
          u32 group_count_y = (guest_output_height + 7) / 8;
@@ -38081,7 +38676,7 @@ index 73cab1f..998c7e6 100644
            gpu::d3d12::objects::DescriptorCPUGPUHandlePair fxaa_descriptors[2];
            if (!RequestOneUseSingleViewDescriptors(static_cast<u32>(rex::CountOf(fxaa_descriptors)),
                                                    fxaa_descriptors)) {
-@@ -2071,7 +2348,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2071,7 +2349,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                                    gpu::d3d12::D3D12Presenter::kGuestOutputInternalState,
                                    D3D12_RESOURCE_STATE_COPY_DEST);
              SubmitBarriers();
@@ -38090,7 +38685,7 @@ index 73cab1f..998c7e6 100644
              PushTransitionBarrier(apply_gamma_dest, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                    apply_gamma_dest_initial_state);
              PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_COPY_DEST,
-@@ -2086,13 +2363,13 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2086,13 +2364,13 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                                    gpu::d3d12::D3D12Presenter::kGuestOutputInternalState,
                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
              // guest_output_resource must return to kGuestOutputInternalState on failure.
@@ -38106,7 +38701,7 @@ index 73cab1f..998c7e6 100644
                  static_cast<UINT>(FXAARootParameter::kConstants),
                  sizeof(fxaa_constants) / sizeof(u32), &fxaa_constants, 0);
              D3D12_UNORDERED_ACCESS_VIEW_DESC fxaa_dest_uav_desc;
-@@ -2102,7 +2379,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2102,7 +2380,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
              fxaa_dest_uav_desc.Texture2D.PlaneSlice = 0;
              device->CreateUnorderedAccessView(guest_output_resource, nullptr, &fxaa_dest_uav_desc,
                                                fxaa_descriptors[0].first);
@@ -38115,7 +38710,7 @@ index 73cab1f..998c7e6 100644
                  static_cast<UINT>(FXAARootParameter::kDestination), fxaa_descriptors[0].second);
              D3D12_SHADER_RESOURCE_VIEW_DESC fxaa_source_srv_desc;
              fxaa_source_srv_desc.Format = kFXAASourceTextureFormat;
-@@ -2114,19 +2391,27 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2114,19 +2392,27 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
              fxaa_source_srv_desc.Texture2D.ResourceMinLODClamp = 0.0f;
              device->CreateShaderResourceView(fxaa_source_texture_.Get(), &fxaa_source_srv_desc,
                                               fxaa_descriptors[1].first);
@@ -38145,7 +38740,7 @@ index 73cab1f..998c7e6 100644
            PushTransitionBarrier(apply_gamma_dest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                  apply_gamma_dest_initial_state);
          }
-@@ -2134,11 +2419,178 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+@@ -2134,11 +2420,181 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
          // Submit all commands before returning the image, as the presenter submits its own after.
          SubmitBarriers();
          EndSubmission(true);
@@ -38321,10 +38916,13 @@ index 73cab1f..998c7e6 100644
 +  acfa_readbacks_this_frame_ = 0;
 +  acfa_occlusion_queries_this_frame_ = 0;
 +  acfa_barriers_this_frame_ = 0;
++  EndPixelHistoryFrame();
++  PollPixelHistory();
++  BeginPixelHistoryFrame();
  }
  
  void D3D12CommandProcessor::OnPrimaryBufferEnd() {
-@@ -2166,6 +2618,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2166,6 +2622,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    if (edram_mode == xenos::EDRAMMode::kCopy) {
      return IssueCopy();
    }
@@ -38332,7 +38930,7 @@ index 73cab1f..998c7e6 100644
  
    bool surface_pitch_is_zero = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0;
  
-@@ -2210,6 +2663,24 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2210,6 +2667,24 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
        return true;
      }
    }
@@ -38357,7 +38955,7 @@ index 73cab1f..998c7e6 100644
    bool memexport_used = memexport_used_vertex || memexport_used_pixel;
  
    if (!BeginSubmission(true)) {
-@@ -2246,6 +2717,57 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2246,6 +2721,57 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    u32 normalized_color_mask =
        pixel_shader ? draw_state::GetNormalizedColorMask(regs, pixel_shader->GetWritesColorTargets())
                     : 0;
@@ -38415,7 +39013,7 @@ index 73cab1f..998c7e6 100644
    if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                      normalized_color_mask, *vertex_shader)) {
      return false;
-@@ -2261,8 +2783,6 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2261,8 +2787,6 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
                     : nullptr;
    u32 bound_depth_and_color_render_target_bits;
    u32 bound_depth_and_color_render_target_formats[1 + xenos::kMaxColorRenderTargets];
@@ -38424,7 +39022,7 @@ index 73cab1f..998c7e6 100644
    if (host_render_targets_used) {
      bound_depth_and_color_render_target_bits =
          render_target_cache_->GetLastUpdateBoundRenderTargets(
-@@ -2272,25 +2792,157 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2272,25 +2796,157 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    }
    void* pipeline_handle;
    ID3D12RootSignature* root_signature;
@@ -38441,7 +39039,7 @@ index 73cab1f..998c7e6 100644
 +  ID3D12RootSignature* zprepass_depth_rs = nullptr;
 +  void* zprepass_color_pipeline = nullptr;
 +  ID3D12RootSignature* zprepass_color_rs = nullptr;
-+  if (zprepass_draw_precheck && acfa_gbuf_bound &&
++  if (zprepass_draw_precheck && acfa_gbuf_bound && !pixel_pick_active_ &&
 +      (bound_depth_and_color_render_target_bits & 1u) != 0u &&
 +      (bound_depth_and_color_render_target_bits & ~3u) == 0u &&
 +      (zprepass_batch_active_ || !zprepass_is_alpha_tested)) {
@@ -38588,7 +39186,7 @@ index 73cab1f..998c7e6 100644
      current_guest_pipeline_ = pipeline_handle;
      current_external_pipeline_ = nullptr;
      ff_depth_bias_update_needed_ = true;
-@@ -2298,6 +2950,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2298,6 +2954,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
  
    u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
    u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
@@ -38597,7 +39195,7 @@ index 73cab1f..998c7e6 100644
  
    bool convert_z_to_float24 =
        host_render_targets_used && render_target_cache_->IsDepthFloat24ConvertedInPixelShader();
-@@ -2307,24 +2961,34 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2307,24 +2965,34 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    if (host_viewport_cache_.Get(
            GetXenosSettings(), regs, draw_resolution_scale_x, draw_resolution_scale_y, true,
            D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, false, normalized_depth_control,
@@ -38638,7 +39236,7 @@ index 73cab1f..998c7e6 100644
  
    if (!UpdateBindings(vertex_shader, pixel_shader, root_signature, memexport_used)) {
      return false;
-@@ -2340,46 +3004,56 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2340,46 +3008,56 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    }
  
    const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
@@ -38733,7 +39331,7 @@ index 73cab1f..998c7e6 100644
      }
    }
  
-@@ -2445,18 +3119,73 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2445,18 +3123,82 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    SetPrimitiveTopology(primitive_topology);
    // Must not call anything that may change the primitive topology from now on.
  
@@ -38791,11 +39389,20 @@ index 73cab1f..998c7e6 100644
      }
      SubmitBarriers();
 +    ensure_draw_gpu_phase();
++    ID3D12Resource* pick_rt0 = nullptr;
++    u32 pick_px = 0, pick_py = 0, pick_bpp = 0;
++    DXGI_FORMAT pick_fmt = DXGI_FORMAT_UNKNOWN;
++    const bool do_pick = pixel_pick_active_ &&
++                         CapturePixelHistoryBeforeDraw(pick_rt0, pick_px, pick_py, pick_bpp, pick_fmt);
      REX_PERF_INC("draw_calls");
      REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
 -    deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
 +    GetDeferredCommandList().D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
                                              0, 0);
++    if (do_pick) {
++      CapturePixelHistoryAfterDraw(pick_rt0, pick_px, pick_py, pick_bpp, pick_fmt,
++                                   vertex_shader, pixel_shader);
++    }
 +    if (acfa_foundation_) {
 +      acfa_foundation_->OnAfterSceneDraw(
 +          *this, *render_target_cache_, *shared_memory_, regs, vertex_shader, pixel_shader,
@@ -38808,7 +39415,7 @@ index 73cab1f..998c7e6 100644
    } else {
      D3D12_INDEX_BUFFER_VIEW index_buffer_view;
      index_buffer_view.SizeInBytes = primitive_processing_result.host_draw_vertex_count;
-@@ -2479,7 +3208,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2479,7 +3221,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
            }
            shared_memory_->UseAsCopySource();
            SubmitBarriers();
@@ -38817,7 +39424,7 @@ index 73cab1f..998c7e6 100644
                scratch_index_buffer, 0, shared_memory_->GetBuffer(),
                primitive_processing_result.guest_index_base, index_buffer_view.SizeInBytes);
            PushTransitionBarrier(scratch_index_buffer, D3D12_RESOURCE_STATE_COPY_DEST,
-@@ -2503,17 +3232,75 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2503,17 +3245,84 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
          REX_UNHANDLED_CASE(primitive_processing_result.index_buffer_type);
          return false;
      }
@@ -38872,11 +39479,20 @@ index 73cab1f..998c7e6 100644
      }
      SubmitBarriers();
 +    ensure_draw_gpu_phase();
++    ID3D12Resource* pick_rt0 = nullptr;
++    u32 pick_px = 0, pick_py = 0, pick_bpp = 0;
++    DXGI_FORMAT pick_fmt = DXGI_FORMAT_UNKNOWN;
++    const bool do_pick = pixel_pick_active_ &&
++                         CapturePixelHistoryBeforeDraw(pick_rt0, pick_px, pick_py, pick_bpp, pick_fmt);
      REX_PERF_INC("draw_calls");
      REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
 -    deferred_command_list_.D3DDrawIndexedInstanced(
 +    GetDeferredCommandList().D3DDrawIndexedInstanced(
          primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
++    if (do_pick) {
++      CapturePixelHistoryAfterDraw(pick_rt0, pick_px, pick_py, pick_bpp, pick_fmt,
++                                   vertex_shader, pixel_shader);
++    }
 +    if (acfa_foundation_) {
 +      acfa_foundation_->OnAfterSceneDraw(
 +          *this, *render_target_cache_, *shared_memory_, regs, vertex_shader, pixel_shader,
@@ -38895,7 +39511,7 @@ index 73cab1f..998c7e6 100644
      if (scratch_index_buffer != nullptr) {
        ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
      }
-@@ -2563,7 +3350,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
+@@ -2563,7 +3372,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
    ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
    u32 readback_buffer_offset = 0;
    for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
@@ -38904,7 +39520,7 @@ index 73cab1f..998c7e6 100644
          readback_buffer, readback_buffer_offset, shared_memory_buffer,
          memexport_range.base_address_dwords << 2, memexport_range.size_bytes);
      readback_buffer_offset += memexport_range.size_bytes;
-@@ -2661,7 +3448,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
+@@ -2661,7 +3470,7 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
    ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
    u32 readback_offset = 0;
    for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
@@ -38913,7 +39529,7 @@ index 73cab1f..998c7e6 100644
          readback.buffers[write_index], readback_offset, shared_memory_buffer,
          memexport_range.base_address_dwords << 2, memexport_range.size_bytes);
      readback_offset += memexport_range.size_bytes;
-@@ -2694,8 +3481,243 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
+@@ -2694,8 +3503,243 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
    return true;
  }
  
@@ -39157,7 +39773,7 @@ index 73cab1f..998c7e6 100644
    if (!BeginSubmission(true)) {
      return false;
    }
-@@ -2703,6 +3725,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+@@ -2703,6 +3747,7 @@ bool D3D12CommandProcessor::IssueCopy() {
        GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
    if (readback_mode == ReadbackResolveMode::kDisabled) {
      u32 written_address, written_length;
@@ -39165,7 +39781,7 @@ index 73cab1f..998c7e6 100644
      return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
                                           written_address, written_length);
    }
-@@ -2711,24 +3734,53 @@ bool D3D12CommandProcessor::IssueCopy() {
+@@ -2711,24 +3756,53 @@ bool D3D12CommandProcessor::IssueCopy() {
  
  bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
    u32 written_address, written_length;
@@ -39222,7 +39838,7 @@ index 73cab1f..998c7e6 100644
    u32 write_index = rb.current_index;
    u32 size = AlignReadbackBufferSize(written_length);
  
-@@ -2748,7 +3800,7 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2748,7 +3822,7 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
          rb.buffers[write_index]->Unmap(0, nullptr);
          rb.mapped_data[write_index] = nullptr;
        }
@@ -39231,7 +39847,7 @@ index 73cab1f..998c7e6 100644
      }
      rb.buffers[write_index] = buffer;
      rb.sizes[write_index] = size;
-@@ -2763,6 +3815,12 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2763,6 +3837,12 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
      return true;
    }
  
@@ -39244,7 +39860,7 @@ index 73cab1f..998c7e6 100644
    if (is_scaled) {
      if (!resolve_downscale_pipeline_ || !resolve_downscale_root_signature_) {
        return true;
-@@ -2774,7 +3832,7 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2774,7 +3854,7 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
          xenos::FormatInfo::Get(static_cast<u32>(copy_dest_info.copy_dest_format));
      u32 bits_per_pixel = format_info->bits_per_pixel;
      if (bits_per_pixel != 8 && bits_per_pixel != 16 && bits_per_pixel != 32 &&
@@ -39253,7 +39869,7 @@ index 73cab1f..998c7e6 100644
        return true;
      }
  
-@@ -2782,11 +3840,11 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2782,11 +3862,11 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
      if (!rex::bit_scan_forward(bits_per_pixel >> 3, &pixel_size_log2)) {
        return true;
      }
@@ -39268,7 +39884,7 @@ index 73cab1f..998c7e6 100644
  
      u32 scaled_length = static_cast<u32>(texture_cache_->GetCurrentScaledResolveRangeLength());
      u64 scaled_address = texture_cache_->GetCurrentScaledResolveRangeStart();
-@@ -2855,33 +3913,76 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2855,33 +3935,76 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
      SubmitBarriers();
  
@@ -39363,7 +39979,7 @@ index 73cab1f..998c7e6 100644
      PushTransitionBarrier(resolve_downscale_buffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
      texture_cache_->TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-@@ -2890,14 +3991,11 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2890,14 +4013,11 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
      shared_memory_->UseAsCopySource();
      SubmitBarriers();
      ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
@@ -39380,7 +39996,7 @@ index 73cab1f..998c7e6 100644
    u32 read_index = write_index;
    if (use_delayed_sync) {
      read_index = 1 - write_index;
-@@ -2905,17 +4003,15 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2905,17 +4025,15 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
      return true;
    }
  
@@ -39399,7 +40015,7 @@ index 73cab1f..998c7e6 100644
    if (should_copy && rb.buffers[read_index] && written_length <= rb.sizes[read_index] &&
        rb.mapped_data[read_index]) {
      u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
-@@ -2928,65 +4024,70 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -2928,65 +4046,70 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
    return true;
  }
  
@@ -39520,7 +40136,7 @@ index 73cab1f..998c7e6 100644
        break;
      }
      if (command_allocator_writable_last_) {
-@@ -3001,14 +4102,494 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
+@@ -3001,14 +4124,494 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
    if (!command_allocator_submitted_first_) {
      command_allocator_submitted_last_ = nullptr;
    }
@@ -40022,34 +40638,374 @@ index 73cab1f..998c7e6 100644
  
    while (!resources_for_deletion_.empty()) {
      if (resources_for_deletion_.front().first > submission_completed_) {
-@@ -3060,15 +4641,17 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
-   if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
-     for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
-          node = node->pNext) {
+@@ -3051,41 +4654,472 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+   REXGPU_ERROR("D3D12 device removed: HRESULT 0x{:08X}, {}", static_cast<unsigned>(reason),
+                reason_str);
+ 
++  std::string dred_json = "{\"breadcrumbs\":[";
++  bool first_bc = true;
+   Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+-  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
++  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
++    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
++    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
++      for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
++           node = node->pNext) {
++        if (!node->pLastBreadcrumbValue || !node->pCommandHistory || node->BreadcrumbCount == 0) {
++          continue;
++        }
++        const u32 completed = *node->pLastBreadcrumbValue;
++        const char* cl_name =
++            node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "<unnamed>";
++        REXGPU_ERROR("DRED breadcrumb [{}]: completed {} of {} ops", cl_name, completed,
++                     node->BreadcrumbCount);
++        u32 last = std::min(completed, node->BreadcrumbCount);
++        u32 start = last > 4 ? last - 4 : 0;
++        u32 end = std::min(last + 2, node->BreadcrumbCount);
++        for (u32 i = start; i < end; i++) {
++          REXGPU_ERROR("  [{}] op type {}{}", i, static_cast<int>(node->pCommandHistory[i]),
++                       i == last ? " <-- FAULT" : "");
++        }
++        if (!first_bc) dred_json += ",";
++        first_bc = false;
++        char bbuf[256];
++        std::snprintf(bbuf, sizeof(bbuf),
++                      "{\"cl\":\"%s\",\"completed\":%u,\"total\":%u,\"fault_op\":%d}",
++                      cl_name, completed, node->BreadcrumbCount,
++                      (last < node->BreadcrumbCount)
++                          ? static_cast<int>(node->pCommandHistory[last])
++                          : -1);
++        dred_json += bbuf;
++      }
++    }
++
++    D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
++    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault)) &&
++        page_fault.PageFaultVA != 0) {
++      REXGPU_ERROR("DRED page fault at VA 0x{:016X}", page_fault.PageFaultVA);
++      char pfbuf[96];
++      std::snprintf(pfbuf, sizeof(pfbuf), "],\"page_fault_va\":\"0x%016llX\"}",
++                    static_cast<unsigned long long>(page_fault.PageFaultVA));
++      dred_json += pfbuf;
++    } else {
++      dred_json += "],\"page_fault_va\":\"0x0\"}";
++    }
++  } else {
++    dred_json += "],\"dred_available\":false}";
++  }
++  if (auto* acfa_bridge = ::AcfaGetFoundationBridge()) {
++    if (auto cb = acfa_bridge->gpu_crash_cb.load(std::memory_order_acquire)) {
++      cb(static_cast<uint32_t>(reason), reason_str, dred_json.c_str());
++    }
++  }
++}
++
++namespace {
++
++u32 PixelPickFormatBpp(DXGI_FORMAT fmt) noexcept {
++  switch (fmt) {
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++    case DXGI_FORMAT_B8G8R8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++    case DXGI_FORMAT_R10G10B10A2_UNORM:
++    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
++    case DXGI_FORMAT_R11G11B10_FLOAT:
++    case DXGI_FORMAT_R32_FLOAT:
++    case DXGI_FORMAT_R16G16_FLOAT:
++    case DXGI_FORMAT_R16G16_UNORM:
++      return 4u;
++    case DXGI_FORMAT_R16G16B16A16_FLOAT:
++    case DXGI_FORMAT_R16G16B16A16_UNORM:
++    case DXGI_FORMAT_R16G16B16A16_SNORM:
++    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
++      return 8u;
++    case DXGI_FORMAT_R32G32B32A32_FLOAT:
++    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
++      return 16u;
++    default:
++      return 0u;
++  }
++}
++
++}  // namespace
++
++void D3D12CommandProcessor::ShutdownPixelHistory() {
++  pixel_pick_active_ = false;
++  pixel_pick_in_flight_ = false;
++  pixel_pick_entries_.clear();
++  pixel_pick_readback_buf_.Reset();
++}
++
++void D3D12CommandProcessor::BeginPixelHistoryFrame() {
++  if (pixel_pick_in_flight_ || pixel_pick_active_) return;
++  auto* acfa_bridge = ::AcfaGetFoundationBridge();
++  if (!acfa_bridge) return;
++  const u64 req = acfa_bridge->pixel_history_req_seq.load(std::memory_order_acquire);
++  if (req == 0u || req == pixel_pick_last_req_seq_) return;
++
++  if (!pixel_pick_readback_buf_) {
++    ID3D12Device* dev = GetD3D12Provider().GetDevice();
++    if (!dev) return;
++    D3D12_RESOURCE_DESC desc = {};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    desc.Width = static_cast<UINT64>(kPixelPickMaxSlots) * kPixelPickSlotStride;
++    desc.Height = 1;
++    desc.DepthOrArraySize = 1;
++    desc.MipLevels = 1;
++    desc.Format = DXGI_FORMAT_UNKNOWN;
++    desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    if (FAILED(dev->CreateCommittedResource(
++            &gpu::d3d12::objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &desc,
++            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++            IID_PPV_ARGS(pixel_pick_readback_buf_.ReleaseAndGetAddressOf())))) {
++      return;
++    }
++    pixel_pick_readback_buf_->SetName(L"ACFA PixelHistory Readback");
++  }
++
++  pixel_pick_last_req_seq_ = req;
++  pixel_pick_active_seq_ = req;
++  pixel_pick_u_ = std::clamp(acfa_bridge->pixel_history_req_u.load(std::memory_order_relaxed), 0.0f, 1.0f);
++  pixel_pick_v_ = std::clamp(acfa_bridge->pixel_history_req_v.load(std::memory_order_relaxed), 0.0f, 1.0f);
++  pixel_pick_entries_.clear();
++  pixel_pick_entries_.reserve(kPixelPickMaxSlots);
++  pixel_pick_draw_counter_ = 0u;
++  pixel_pick_last_rt_ = nullptr;
++  pixel_pick_frame_id_ = frame_current_;
++  pixel_pick_active_ = true;
++}
++
++bool D3D12CommandProcessor::CapturePixelHistoryBeforeDraw(ID3D12Resource*& out_rt0, u32& out_px,
++                                                          u32& out_py, u32& out_bpp,
++                                                          DXGI_FORMAT& out_fmt) {
++  ++pixel_pick_draw_counter_;
++  if (!pixel_pick_active_ || !render_target_cache_ || !pixel_pick_readback_buf_ ||
++      pixel_pick_entries_.size() + 2u > kPixelPickMaxSlots) {
++    return false;
++  }
++  ID3D12Resource* rt0 = render_target_cache_->GetCurrentColorRenderTargetResource(0);
++  D3D12_RESOURCE_STATES* st_ptr = render_target_cache_->GetCurrentColorRenderTargetStatePtr(0);
++  if (!rt0 || !st_ptr || *st_ptr != D3D12_RESOURCE_STATE_RENDER_TARGET) return false;
++
++  const D3D12_RESOURCE_DESC desc = rt0->GetDesc();
++  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
++      desc.Width < 640u || desc.Height < 360u) {
++    return false;
++  }
++  const u32 bpp = PixelPickFormatBpp(desc.Format);
++  if (bpp == 0u) return false;
++
++  // Map normalized UV onto active viewport / RT pixel coords.
++  const u32 active_w = (ff_viewport_.Width >= 64.0f)
++                           ? std::min<u32>(static_cast<u32>(ff_viewport_.Width + 0.5f),
++                                           static_cast<u32>(desc.Width))
++                           : static_cast<u32>(desc.Width);
++  const u32 active_h = (ff_viewport_.Height >= 64.0f)
++                           ? std::min<u32>(static_cast<u32>(ff_viewport_.Height + 0.5f),
++                                           desc.Height)
++                           : desc.Height;
++  const u32 px = std::min<u32>(static_cast<u32>(pixel_pick_u_ * static_cast<f32>(active_w)),
++                               static_cast<u32>(desc.Width) - 1u);
++  const u32 py = std::min<u32>(static_cast<u32>(pixel_pick_v_ * static_cast<f32>(active_h)),
++                               desc.Height - 1u);
++  if (static_cast<LONG>(px) < ff_scissor_.left || static_cast<LONG>(px) >= ff_scissor_.right ||
++      static_cast<LONG>(py) < ff_scissor_.top || static_cast<LONG>(py) >= ff_scissor_.bottom) {
++    return false;
++  }
++
++  out_rt0 = rt0;
++  out_px = px;
++  out_py = py;
++  out_bpp = bpp;
++  out_fmt = desc.Format;
++  pixel_pick_last_px_ = px;
++  pixel_pick_last_py_ = py;
++
++  if (rt0 != pixel_pick_last_rt_) {
++    const u32 slot = static_cast<u32>(pixel_pick_entries_.size());
++    PixelPickEntry base = {};
++    base.rt_res = rt0;
++    base.bpp = bpp;
++    base.rt_w = static_cast<u32>(desc.Width);
++    base.rt_h = desc.Height;
++    base.is_baseline = true;
++    pixel_pick_entries_.push_back(base);
++    pixel_pick_last_rt_ = rt0;
++
++    PushTransitionBarrier(rt0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    SubmitBarriers();
++    D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
++    dst_loc.pResource = pixel_pick_readback_buf_.Get();
++    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    dst_loc.PlacedFootprint.Offset = static_cast<UINT64>(slot) * kPixelPickSlotStride;
++    dst_loc.PlacedFootprint.Footprint.Format = desc.Format;
++    dst_loc.PlacedFootprint.Footprint.Width = 1;
++    dst_loc.PlacedFootprint.Footprint.Height = 1;
++    dst_loc.PlacedFootprint.Footprint.Depth = 1;
++    dst_loc.PlacedFootprint.Footprint.RowPitch = kPixelPickSlotStride;
++    D3D12_TEXTURE_COPY_LOCATION src_loc = {};
++    src_loc.pResource = rt0;
++    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    src_loc.SubresourceIndex = 0;
++    D3D12_BOX box = {px, py, 0, px + 1u, py + 1u, 1};
++    GetDeferredCommandList().D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
++    PushTransitionBarrier(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    SubmitBarriers();
++  }
++  return true;
++}
++
++void D3D12CommandProcessor::CapturePixelHistoryAfterDraw(ID3D12Resource* rt0, u32 px, u32 py,
++                                                         u32 bpp, DXGI_FORMAT fmt,
++                                                         const D3D12Shader* vs,
++                                                         const D3D12Shader* ps) {
++  if (!pixel_pick_active_ || !rt0 || !pixel_pick_readback_buf_ ||
++      pixel_pick_entries_.size() >= kPixelPickMaxSlots) {
+     return;
+   }
++  const u32 slot = static_cast<u32>(pixel_pick_entries_.size());
++  const D3D12_RESOURCE_DESC desc = rt0->GetDesc();
++  PixelPickEntry e = {};
++  e.rt_res = rt0;
++  e.bpp = bpp;
++  e.draw_id = pixel_pick_draw_counter_;
++  e.rt_w = static_cast<u32>(desc.Width);
++  e.rt_h = desc.Height;
++  e.vs_hash = vs ? vs->GetUcodeDataHash() : 0u;
++  e.ps_hash = ps ? ps->GetUcodeDataHash() : 0u;
++  e.tf_mask = 0u;
++  if (ps) {
++    for (const Shader::TextureBinding& b : ps->GetTextureBindings()) {
++      if (b.fetch_constant < 32u) e.tf_mask |= (1u << b.fetch_constant);
++    }
++  }
++
++  // Format bound tf0..tf15 guest resolutions directly from Xenos fetch constants.
++  size_t pos = 0;
++  const xenos::RegisterFile& regs = *register_file_;
++  for (u32 tf = 0; tf < 16u && pos + 16u < sizeof(e.bound_textures); ++tf) {
++    if ((e.tf_mask & (1u << tf)) == 0u) continue;
++    const auto fetch = regs.GetTextureFetch(tf);
++    const u32 tw = fetch.size_2d.width + 1u;
++    const u32 th = fetch.size_2d.height + 1u;
++    const int n = std::snprintf(e.bound_textures + pos, sizeof(e.bound_textures) - pos,
++                                "%stf%u=%ux%u", pos ? " " : "", tf, tw, th);
++    if (n > 0) pos += static_cast<size_t>(n);
++  }
++  pixel_pick_entries_.push_back(e);
++
++  PushTransitionBarrier(rt0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
++  SubmitBarriers();
++  D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
++  dst_loc.pResource = pixel_pick_readback_buf_.Get();
++  dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++  dst_loc.PlacedFootprint.Offset = static_cast<UINT64>(slot) * kPixelPickSlotStride;
++  dst_loc.PlacedFootprint.Footprint.Format = fmt;
++  dst_loc.PlacedFootprint.Footprint.Width = 1;
++  dst_loc.PlacedFootprint.Footprint.Height = 1;
++  dst_loc.PlacedFootprint.Footprint.Depth = 1;
++  dst_loc.PlacedFootprint.Footprint.RowPitch = kPixelPickSlotStride;
++  D3D12_TEXTURE_COPY_LOCATION src_loc = {};
++  src_loc.pResource = rt0;
++  src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  src_loc.SubresourceIndex = 0;
++  D3D12_BOX box = {px, py, 0, px + 1u, py + 1u, 1};
++  GetDeferredCommandList().D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
++  PushTransitionBarrier(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
++  SubmitBarriers();
++}
+ 
+-  D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
+-  if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+-    for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
+-         node = node->pNext) {
 -      if (!node->pLastBreadcrumbValue || !node->pCommandHistory ||
 -          *node->pLastBreadcrumbValue == 0) {
-+      if (!node->pLastBreadcrumbValue || !node->pCommandHistory || node->BreadcrumbCount == 0) {
-         continue;
-       }
+-        continue;
+-      }
 -      REXGPU_ERROR("DRED breadcrumb: completed {} of {} ops", *node->pLastBreadcrumbValue,
-+      const u32 completed = *node->pLastBreadcrumbValue;
-+      const char* cl_name =
-+          node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "<unnamed>";
-+      REXGPU_ERROR("DRED breadcrumb [{}]: completed {} of {} ops", cl_name, completed,
-                    node->BreadcrumbCount);
+-                   node->BreadcrumbCount);
 -      u32 last = std::min(*node->pLastBreadcrumbValue, node->BreadcrumbCount);
 -      u32 start = last > 3 ? last - 3 : 0;
 -      u32 end = std::min(last + 1, node->BreadcrumbCount);
-+      u32 last = std::min(completed, node->BreadcrumbCount);
-+      u32 start = last > 4 ? last - 4 : 0;
-+      u32 end = std::min(last + 2, node->BreadcrumbCount);
-       for (u32 i = start; i < end; i++) {
-         REXGPU_ERROR("  [{}] op type {}{}", i, static_cast<int>(node->pCommandHistory[i]),
-                      i == last ? " <-- FAULT" : "");
-@@ -3082,10 +4665,128 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+-      for (u32 i = start; i < end; i++) {
+-        REXGPU_ERROR("  [{}] op type {}{}", i, static_cast<int>(node->pCommandHistory[i]),
+-                     i == last ? " <-- FAULT" : "");
++void D3D12CommandProcessor::EndPixelHistoryFrame() {
++  if (!pixel_pick_active_) return;
++  pixel_pick_active_ = false;
++  pixel_pick_submission_ = submission_current_;
++  pixel_pick_in_flight_ = true;
++}
++
++void D3D12CommandProcessor::PollPixelHistory() {
++  if (!pixel_pick_in_flight_ || !pixel_pick_readback_buf_) return;
++  if (submission_completed_ < pixel_pick_submission_) return;
++  pixel_pick_in_flight_ = false;
++
++  rex::gpu::AcfaPixelHistoryResult res = {};
++  res.seq = pixel_pick_active_seq_;
++  res.frame_id = pixel_pick_frame_id_;
++  res.px = pixel_pick_last_px_;
++  res.py = pixel_pick_last_py_;
++  res.total_sampled_draws = static_cast<u32>(pixel_pick_entries_.size());
++
++  const D3D12_RANGE read_range = {
++      0, static_cast<SIZE_T>(pixel_pick_entries_.size()) * kPixelPickSlotStride};
++  const D3D12_RANGE empty_write = {0, 0};
++  void* mapped = nullptr;
++  if (!pixel_pick_entries_.empty() &&
++      SUCCEEDED(pixel_pick_readback_buf_->Map(0, &read_range, &mapped)) && mapped) {
++    const u8* base = static_cast<const u8*>(mapped);
++    std::vector<rex::gpu::AcfaPixelHistoryDraw> hits;
++    hits.reserve(16);
++    for (size_t i = 1; i < pixel_pick_entries_.size(); ++i) {
++      const auto& cur = pixel_pick_entries_[i];
++      if (cur.is_baseline) continue;
++      // Compare against immediate predecessor on the same RT resource.
++      if (pixel_pick_entries_[i - 1].rt_res != cur.rt_res) continue;
++      const u8* prev_px = base + (i - 1) * kPixelPickSlotStride;
++      const u8* cur_px = base + i * kPixelPickSlotStride;
++      if (std::memcmp(prev_px, cur_px, cur.bpp) != 0) {
++        rex::gpu::AcfaPixelHistoryDraw h = {};
++        h.draw_id = cur.draw_id;
++        h.rt_w = cur.rt_w;
++        h.rt_h = cur.rt_h;
++        h.tf_mask = cur.tf_mask;
++        h.vs_hash = cur.vs_hash;
++        h.ps_hash = cur.ps_hash;
++        std::memcpy(h.bound_textures, cur.bound_textures, sizeof(h.bound_textures));
++        hits.push_back(h);
+       }
+     }
++    pixel_pick_readback_buf_->Unmap(0, &empty_write);
++
++    const size_t start =
++        (hits.size() > rex::gpu::AcfaPixelHistoryResult::kMaxHits)
++            ? (hits.size() - rex::gpu::AcfaPixelHistoryResult::kMaxHits)
++            : 0;
++    for (size_t i = start; i < hits.size(); ++i) {
++      res.hits[res.hit_count++] = hits[i];
++    }
++    res.valid = true;
    }
- }
  
+-  D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
+-  if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault)) && page_fault.PageFaultVA != 0) {
+-    REXGPU_ERROR("DRED page fault at VA 0x{:016X}", page_fault.PageFaultVA);
++  if (auto* acfa_bridge = ::AcfaGetFoundationBridge()) {
++    const u64 s = acfa_bridge->pixel_history_seqlock.load(std::memory_order_relaxed);
++    acfa_bridge->pixel_history_seqlock.store(s + 1u, std::memory_order_release);
++    std::atomic_thread_fence(std::memory_order_release);
++    acfa_bridge->pixel_history_data = res;
++    std::atomic_thread_fence(std::memory_order_release);
++    acfa_bridge->pixel_history_seqlock.store(s + 2u, std::memory_order_release);
++  }
++}
++
 +void D3D12CommandProcessor::RefreshAcfaFrameSnapshot() {
 +  if (auto* acfa_bridge = ::AcfaGetFoundationBridge()) {
 +    if (render_target_cache_) {
@@ -40165,9 +41121,9 @@ index 73cab1f..998c7e6 100644
 +        acfa_bridge->shadow_mask_enabled.load(std::memory_order_relaxed);
 +    acfa_frame_snap_.rubicon_aa_enabled =
 +        acfa_bridge->rubicon_aa_enabled.load(std::memory_order_relaxed);
-+  }
-+}
-+
+   }
+ }
+ 
  bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
    REX_PROFILE_SCOPE("gpu");
  
@@ -40176,7 +41132,7 @@ index 73cab1f..998c7e6 100644
      return false;
    }
  
-@@ -3097,7 +4798,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3097,7 +5131,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
    ID3D12Device* device = GetD3D12Provider().GetDevice();
    HRESULT device_removed_reason = device->GetDeviceRemovedReason();
    if (FAILED(device_removed_reason)) {
@@ -40185,7 +41141,7 @@ index 73cab1f..998c7e6 100644
      LogDeviceRemovalDiagnostics(device, device_removed_reason);
      if (graphics_system_) {
        graphics_system_->OnHostGPULossFromAnyThread(device_removed_reason !=
-@@ -3118,10 +4819,18 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3118,10 +5152,18 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
      }
    }
  
@@ -40205,7 +41161,7 @@ index 73cab1f..998c7e6 100644
  
      ff_viewport_update_needed_ = true;
      ff_scissor_update_needed_ = true;
-@@ -3134,8 +4843,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3134,8 +5176,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
      current_graphics_root_signature_ = nullptr;
      current_graphics_root_up_to_date_ = 0;
      if (bindless_resources_used_) {
@@ -40216,7 +41172,7 @@ index 73cab1f..998c7e6 100644
      } else {
        view_bindful_heap_current_ = nullptr;
        sampler_bindful_heap_current_ = nullptr;
-@@ -3147,10 +4856,26 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3147,10 +5189,26 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
      primitive_processor_->BeginSubmission();
  
      texture_cache_->BeginSubmission(submission_current_);
@@ -40243,7 +41199,7 @@ index 73cab1f..998c7e6 100644
  
      std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
      std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
-@@ -3190,22 +4915,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -3190,22 +5248,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
  
  bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
    REX_PROFILE_SCOPE("gpu");
@@ -40267,7 +41223,7 @@ index 73cab1f..998c7e6 100644
  
    bool is_closing_frame = is_swap && frame_open_;
  
-@@ -3215,68 +4925,74 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+@@ -3215,68 +5258,74 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
      primitive_processor_->EndFrame();
    }
  
@@ -40304,16 +41260,6 @@ index 73cab1f..998c7e6 100644
 -        command_allocator_writable_first_->command_allocator;
 -    command_allocator->Reset();
 -    command_list_->Reset(command_allocator, nullptr);
--#ifdef REXGLUE_ENABLE_PERF_COUNTERS
--    const u32 timestamp_slot = gpu_timing_
--                                   ? gpu_timestamp_ring_.BeginSubmission(submission_current_)
--                                   : GPUTimestampRing::kNoSlot;
--    if (timestamp_slot != GPUTimestampRing::kNoSlot) {
--      command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
--                              2 * timestamp_slot);
--    }
--#endif
--    deferred_command_list_.Execute(command_list_, command_list_1_);
 +    const u64 sub_idx = submission_current_++;
 +    submitted_sub = sub_idx;
 +    if (acfa_pass_ts_cursor_ > 0 && acfa_pass_ts_mapped_) {
@@ -40329,16 +41275,26 @@ index 73cab1f..998c7e6 100644
 +    ++acfa_submissions_this_frame_;
 +    u32 timestamp_slot = UINT32_MAX;
  #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+-    const u32 timestamp_slot = gpu_timing_
+-                                   ? gpu_timestamp_ring_.BeginSubmission(submission_current_)
+-                                   : GPUTimestampRing::kNoSlot;
+-    if (timestamp_slot != GPUTimestampRing::kNoSlot) {
+-      command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+-                              2 * timestamp_slot);
++    if (gpu_timing_) {
++      timestamp_slot = gpu_timestamp_ring_.BeginSubmission(sub_idx);
+     }
+ #endif
+-    deferred_command_list_.Execute(command_list_, command_list_1_);
+-#ifdef REXGLUE_ENABLE_PERF_COUNTERS
 -    if (timestamp_slot != GPUTimestampRing::kNoSlot) {
 -      command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
 -                              2 * timestamp_slot + 1);
 -      command_list_->ResolveQueryData(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
 -                                      2 * timestamp_slot, 2, gpu_timestamp_readback_.Get(),
 -                                      2 * sizeof(u64) * timestamp_slot);
-+    if (gpu_timing_) {
-+      timestamp_slot = gpu_timestamp_ring_.BeginSubmission(sub_idx);
-     }
- #endif
+-    }
+-#endif
 -    command_list_->Close();
 -    ID3D12CommandList* execute_command_lists[] = {command_list_};
 -    direct_queue->ExecuteCommandLists(1, execute_command_lists);
@@ -40386,7 +41342,7 @@ index 73cab1f..998c7e6 100644
    }
  
    if (is_closing_frame) {
-@@ -3317,11 +5033,240 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+@@ -3317,11 +5366,240 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
  
        shared_memory_->ClearCache();
      }
@@ -40627,7 +41583,7 @@ index 73cab1f..998c7e6 100644
  bool D3D12CommandProcessor::CanEndSubmissionImmediately() const {
    return !submission_open_ || GetXenosSettings().async_shader_compilation.Get() ||
           !pipeline_cache_->IsCreatingPipelines();
-@@ -3386,7 +5331,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+@@ -3386,7 +5664,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
      ff_blend_factor_update_needed_ |= !AreBitsEqual(ff_blend_factor_, blend_factor);
      if (ff_blend_factor_update_needed_) {
        std::memcpy(ff_blend_factor_, blend_factor, sizeof(f32) * 4);
@@ -40636,7 +41592,7 @@ index 73cab1f..998c7e6 100644
        ff_blend_factor_update_needed_ = false;
      }
  
-@@ -3414,9 +5359,9 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+@@ -3414,9 +5692,9 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
        ff_stencil_ref_ = stencil_ref;
        ff_stencil_ref_back_ = stencil_ref_back;
        if (stencil_ref == stencil_ref_back) {
@@ -40648,7 +41604,7 @@ index 73cab1f..998c7e6 100644
                                                                ff_stencil_ref_back_);
        }
        ff_stencil_ref_update_needed_ = false;
-@@ -3426,12 +5371,25 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+@@ -3426,12 +5704,25 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
      if (GetD3D12Provider().IsDynamicDepthBiasSupported()) {
        const draw_state::D3D10DepthBias depth_bias =
            draw_state::GetD3D10DepthBias(regs, primitive_polygonal);
@@ -40678,7 +41634,7 @@ index 73cab1f..998c7e6 100644
        ff_depth_bias_update_needed_ |=
            std::bit_cast<u32>(ff_depth_bias_) != std::bit_cast<u32>(depth_bias_constant) ||
            std::bit_cast<u32>(ff_depth_bias_slope_scaled_) !=
-@@ -3439,7 +5397,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
+@@ -3439,7 +5730,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
        if (ff_depth_bias_update_needed_) {
          ff_depth_bias_ = depth_bias_constant;
          ff_depth_bias_slope_scaled_ = depth_bias_slope_scaled;
@@ -40687,7 +41643,7 @@ index 73cab1f..998c7e6 100644
          ff_depth_bias_update_needed_ = false;
        }
      }
-@@ -3450,7 +5408,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3450,7 +5741,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
      bool shared_memory_is_uav, bool primitive_polygonal, u32 line_loop_closing_index,
      xenos::Endian index_endian, const draw_state::HostViewport& viewport_info,
      u32 used_texture_mask, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -40697,7 +41653,7 @@ index 73cab1f..998c7e6 100644
    REX_PROFILE_SCOPE("gpu");
  
    const xenos::RegisterFile& regs = *register_file_;
-@@ -3471,8 +5430,6 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3471,8 +5763,6 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
  
    bool edram_rov_used =
        render_target_cache_->GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
@@ -40706,7 +41662,7 @@ index 73cab1f..998c7e6 100644
  
    // Fully overlapping render targets are not excluded, dynamic control flow may pick one of them.
    xenos::reg::RB_COLOR_INFO color_infos[4];
-@@ -3612,11 +5569,38 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3612,11 +5902,38 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
      }
    }
  
@@ -40747,7 +41703,7 @@ index 73cab1f..998c7e6 100644
    }
  
    if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kPointList) {
-@@ -3636,10 +5620,10 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3636,10 +5953,10 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
      system_constants_.point_constant_diameter[1] = point_constant_diameter_y;
      // 2 because 1 in NDC is half the viewport axis, 0.5 for the diameter to radius conversion.
      f32 point_screen_diameter_to_ndc_radius_x =
@@ -40760,7 +41716,7 @@ index 73cab1f..998c7e6 100644
          static_cast<f32>(std::max(viewport_info.xy_extent[1], u32{1}));
      dirty |= system_constants_.point_screen_diameter_to_ndc_radius[0] !=
               point_screen_diameter_to_ndc_radius_x;
-@@ -3674,9 +5658,161 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3674,9 +5991,161 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
    dirty |= system_constants_.textures_resolution_scaled != textures_resolution_scaled;
    system_constants_.textures_resolution_scaled = textures_resolution_scaled;
  
@@ -40922,7 +41878,7 @@ index 73cab1f..998c7e6 100644
    dirty |= system_constants_.sample_count_log2[0] != sample_count_log2_x;
    dirty |= system_constants_.sample_count_log2[1] != sample_count_log2_y;
    system_constants_.sample_count_log2[0] = sample_count_log2_x;
-@@ -3689,8 +5825,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3689,8 +6158,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
    dirty |= system_constants_.alpha_to_mask != alpha_to_mask;
    system_constants_.alpha_to_mask = alpha_to_mask;
  
@@ -40933,7 +41889,7 @@ index 73cab1f..998c7e6 100644
  
    if (edram_rov_used) {
      u32 edram_32bpp_tile_pitch_dwords_scaled =
-@@ -3770,7 +5906,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+@@ -3770,7 +6239,8 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
      // Non square scaling takes the max to revert the worst case, as less bias means Z fighting.
      f32 poly_offset_scale_factor =
          xenos::kPolygonOffsetScaleSubpixelUnit *
@@ -40943,7 +41899,7 @@ index 73cab1f..998c7e6 100644
      poly_offset_front_scale *= poly_offset_scale_factor;
      poly_offset_back_scale *= poly_offset_scale_factor;
      dirty |= system_constants_.edram_poly_offset_front_scale != poly_offset_front_scale;
-@@ -3847,7 +5984,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -3847,7 +6317,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                            current_graphics_root_bindful_extras_);
      }
      current_graphics_root_up_to_date_ = 0;
@@ -40952,7 +41908,7 @@ index 73cab1f..998c7e6 100644
    }
  
    u32 root_parameter_fetch_constants = bindless_resources_used_
-@@ -3925,20 +6062,92 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -3925,20 +6395,92 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
        return false;
      }
      for (u32 i = 0; i < 4; ++i) {
@@ -41054,7 +42010,7 @@ index 73cab1f..998c7e6 100644
    if (!cbuffer_binding_float_pixel_.up_to_date) {
      u8* float_constants = constant_buffer_pool_->Request(
          frame_current_, sizeof(f32) * 4 * std::max(float_constant_count_pixel, static_cast<u32>(1)),
-@@ -3950,18 +6159,174 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -3950,18 +6492,174 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
      if (pixel_shader != nullptr) {
        const Shader::ConstantRegisterMap& float_constant_map_pixel =
            pixel_shader->GetConstantRegisterMap();
@@ -41233,7 +42189,7 @@ index 73cab1f..998c7e6 100644
      }
      cbuffer_binding_float_pixel_.up_to_date = true;
      current_graphics_root_up_to_date_ &= ~(1u << root_parameter_float_constants_pixel);
-@@ -4010,21 +6375,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4010,21 +6708,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
    size_t texture_count_vertex = textures_vertex.size();
    size_t sampler_count_vertex = samplers_vertex.size();
    if (sampler_count_vertex) {
@@ -41269,7 +42225,7 @@ index 73cab1f..998c7e6 100644
      }
    }
  
-@@ -4040,20 +6409,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4040,20 +6742,25 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
      samplers_pixel = &pixel_shader->GetSamplerBindingsAfterTranslation();
      sampler_count_pixel = samplers_pixel->size();
      if (sampler_count_pixel) {
@@ -41304,7 +42260,7 @@ index 73cab1f..998c7e6 100644
        }
      }
    } else {
-@@ -4088,6 +6462,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4088,6 +6795,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
        for (u32 i = 0; i < 2; ++i) {
          if (i) {
            // After an overflow, sampler indices are undefined even if heap creation fails.
@@ -41312,7 +42268,7 @@ index 73cab1f..998c7e6 100644
            cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
            cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;
            ID3D12DescriptorHeap* sampler_heap_new;
-@@ -4119,9 +6494,13 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4119,9 +6827,13 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
            sampler_bindless_heap_allocated_ = 0;
            // The heap only holds texture cache samplers, so invalidate all of them.
            texture_cache_bindless_sampler_map_.clear();
@@ -41328,7 +42284,7 @@ index 73cab1f..998c7e6 100644
          }
          bool samplers_overflowed = false;
          if (sampler_count_vertex && !cbuffer_binding_descriptor_indices_vertex_.up_to_date) {
-@@ -4408,27 +6787,27 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4408,27 +7120,27 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
    }
  
    if (!(current_graphics_root_up_to_date_ & (1u << root_parameter_fetch_constants))) {
@@ -41361,7 +42317,7 @@ index 73cab1f..998c7e6 100644
                                                                  cbuffer_binding_bool_loop_.address);
      current_graphics_root_up_to_date_ |= 1u << root_parameter_bool_loop_constants;
    }
-@@ -4447,32 +6826,32 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4447,32 +7159,32 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
                                                         ? gpu_handle_shared_memory_uav_and_edram_
                                                         : gpu_handle_shared_memory_srv_and_edram_;
      }
@@ -41399,7 +42355,7 @@ index 73cab1f..998c7e6 100644
                                                                 view_bindless_heap_gpu_start_);
        current_graphics_root_up_to_date_ |= 1u << kRootParameterBindlessViewHeap;
      }
-@@ -4481,28 +6860,28 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4481,28 +7193,28 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
      extra_index = current_graphics_root_bindful_extras_.textures_pixel;
      if (extra_index != RootBindfulExtraParameterIndices::kUnavailable &&
          !(current_graphics_root_up_to_date_ & (1u << extra_index))) {
@@ -41432,7 +42388,7 @@ index 73cab1f..998c7e6 100644
                                                                 gpu_handle_samplers_vertex_);
        current_graphics_root_up_to_date_ |= 1u << extra_index;
      }
-@@ -4512,7 +6891,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+@@ -4512,7 +7224,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
  }
  
  void D3D12CommandProcessor::EvictOldReadbackBuffers(
@@ -41441,7 +42397,7 @@ index 73cab1f..998c7e6 100644
    if (buffer_map.empty()) {
      return;
    }
-@@ -4532,7 +6911,7 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
+@@ -4532,7 +7244,7 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
          if (readback.mapped_data[i]) {
            readback.buffers[i]->Unmap(0, nullptr);
          }
@@ -41450,7 +42406,7 @@ index 73cab1f..998c7e6 100644
        }
        readback.buffers[i] = nullptr;
        readback.mapped_data[i] = nullptr;
-@@ -4561,7 +6940,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(u32 size) {
+@@ -4561,7 +7273,7 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(u32 size) {
        REXGPU_FAIL(nullptr, "Failed to create a {} MB readback buffer", size >> 20);
      }
      if (readback_buffer_ != nullptr) {
@@ -41459,7 +42415,7 @@ index 73cab1f..998c7e6 100644
      }
      readback_buffer_ = buffer;
      readback_buffer_size_ = size;
-@@ -4710,13 +7089,395 @@ void D3D12CommandProcessor::CollectGPUTimestamps(u64 first_submission, u64 last_
+@@ -4710,13 +7422,395 @@ void D3D12CommandProcessor::CollectGPUTimestamps(u64 first_submission, u64 last_
  }
  #endif
  
@@ -41856,7 +42812,7 @@ index 73cab1f..998c7e6 100644
                                           host_index);
        EndSubmission(false);
      }
-@@ -4746,7 +7507,7 @@ bool D3D12CommandProcessor::BeginGuestOcclusionQuery(u32 sample_count_address) {
+@@ -4746,7 +7840,7 @@ bool D3D12CommandProcessor::BeginGuestOcclusionQuery(u32 sample_count_address) {
      return false;
    }
  
@@ -41865,7 +42821,7 @@ index 73cab1f..998c7e6 100644
                                         host_index);
    active_occlusion_query_.sample_count_address = sample_count_address;
    active_occlusion_query_.host_index = host_index;
-@@ -4762,14 +7523,15 @@ bool D3D12CommandProcessor::EndGuestOcclusionQuery(xenos::DepthSampleCounts* sam
+@@ -4762,14 +7856,15 @@ bool D3D12CommandProcessor::EndGuestOcclusionQuery(xenos::DepthSampleCounts* sam
  
    u32 host_index = active_occlusion_query_.host_index;
    active_occlusion_query_ = {};
@@ -41883,7 +42839,7 @@ index 73cab1f..998c7e6 100644
        occlusion_query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, host_index, 1,
        occlusion_query_readback_.Get(), sizeof(u64) * host_index);
  
-@@ -4796,13 +7558,14 @@ u64 D3D12CommandProcessor::NormalizeOcclusionSamples(u64 samples) const {
+@@ -4796,13 +7891,14 @@ u64 D3D12CommandProcessor::NormalizeOcclusionSamples(u64 samples) const {
    if (samples == 0 || !texture_cache_) {
      return samples;
    }
@@ -41904,7 +42860,7 @@ index 73cab1f..998c7e6 100644
  
  void D3D12CommandProcessor::WriteGuestOcclusionResult(xenos::DepthSampleCounts* sample_counts,
 diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
-index ee5c81c..a2c6663 100644
+index ee5c81c..9ab94bf 100644
 --- a/src/gpu/xenos/d3d12/command_processor.h
 +++ b/src/gpu/xenos/d3d12/command_processor.h
 @@ -14,15 +14,20 @@
@@ -42184,7 +43140,7 @@ index ee5c81c..a2c6663 100644
  
    bool debug_markers_enabled_ = false;
  
-@@ -573,9 +742,25 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -573,8 +742,24 @@ class D3D12CommandProcessor : public CommandProcessor {
      u32 scale_x;
      u32 scale_y;
      u32 pixel_size_log2;
@@ -42192,8 +43148,8 @@ index ee5c81c..a2c6663 100644
 +    u32 chunk_bytes_log2;
 +    u32 total_dwords;
 +    u32 extent_delta_bytes;
-     u32 half_pixel_offset;
-   };
++    u32 half_pixel_offset;
++  };
 +  struct ResolveDownscaleRationalConstants {
 +    u32 scale_x_num;
 +    u32 scale_x_denom;
@@ -42202,15 +43158,14 @@ index ee5c81c..a2c6663 100644
 +    u32 bpb_log2;
 +    u32 total_dwords;
 +    u32 extent_delta_bytes;
-+    u32 half_pixel_offset;
+     u32 half_pixel_offset;
 +    u32 pitch_px_unscaled;
 +    u32 pad0;
 +    u32 pad1;
 +    u32 pad2;
-+  };
+   };
    enum class ResolveDownscaleRootParameter : u8 {
      kConstants,
-     kSource,
 @@ -585,6 +770,8 @@ class D3D12CommandProcessor : public CommandProcessor {
    };
    Microsoft::WRL::ComPtr<ID3D12RootSignature> resolve_downscale_root_signature_;
@@ -42324,7 +43279,7 @@ index ee5c81c..a2c6663 100644
    ConstantBufferBinding cbuffer_binding_bool_loop_;
    ConstantBufferBinding cbuffer_binding_fetch_;
    ConstantBufferBinding cbuffer_binding_descriptor_indices_vertex_;
-@@ -726,6 +1003,66 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -726,6 +1003,104 @@ class D3D12CommandProcessor : public CommandProcessor {
    std::vector<draw_state::MemExportRange> memexport_ranges_;
    /** The vertex fetch and memexport ranges of a draw, requested in one call. */
    std::vector<std::pair<u32, u32>> draw_request_ranges_;
@@ -42388,6 +43343,44 @@ index ee5c81c..a2c6663 100644
 +  bool acfa_live_scale_modified_ = false;
 +  u32 acfa_prev_upscaler_backend_ = 0u;
 +  bool acfa_upscaler_tracking_init_ = false;
++
++  // Workbench v2.0 Option A: 1-frame live draw-call & shader pixel history picker (0ms when idle).
++  static constexpr u32 kPixelPickMaxSlots = 512u;
++  static constexpr u32 kPixelPickSlotStride = 256u;
++  struct PixelPickEntry {
++    ID3D12Resource* rt_res = nullptr;
++    u32 bpp = 0u;
++    u32 draw_id = 0u;
++    u32 rt_w = 0u;
++    u32 rt_h = 0u;
++    u32 tf_mask = 0u;
++    u64 vs_hash = 0u;
++    u64 ps_hash = 0u;
++    bool is_baseline = false;
++    char bound_textures[96]{};
++  };
++  void PollPixelHistory();
++  void BeginPixelHistoryFrame();
++  void EndPixelHistoryFrame();
++  void ShutdownPixelHistory();
++  bool CapturePixelHistoryBeforeDraw(ID3D12Resource*& out_rt0, u32& out_px, u32& out_py,
++                                     u32& out_bpp, DXGI_FORMAT& out_fmt);
++  void CapturePixelHistoryAfterDraw(ID3D12Resource* rt0, u32 px, u32 py, u32 bpp,
++                                    DXGI_FORMAT fmt, const D3D12Shader* vs, const D3D12Shader* ps);
++  Microsoft::WRL::ComPtr<ID3D12Resource> pixel_pick_readback_buf_;
++  std::vector<PixelPickEntry> pixel_pick_entries_;
++  bool pixel_pick_active_ = false;
++  bool pixel_pick_in_flight_ = false;
++  u64 pixel_pick_last_req_seq_ = 0u;
++  u64 pixel_pick_active_seq_ = 0u;
++  u64 pixel_pick_submission_ = 0u;
++  u64 pixel_pick_frame_id_ = 0u;
++  f32 pixel_pick_u_ = 0.5f;
++  f32 pixel_pick_v_ = 0.5f;
++  u32 pixel_pick_draw_counter_ = 0u;
++  u32 pixel_pick_last_px_ = 0u;
++  u32 pixel_pick_last_py_ = 0u;
++  ID3D12Resource* pixel_pick_last_rt_ = nullptr;
  };
  
  }  // namespace rex::gpu::d3d12
@@ -51936,7 +52929,7 @@ index 2deb8af..7671804 100644
    return GetPath() == Path::kHostRenderTargets &&
           !command_processor_.GetXenosSettings().snorm16_render_target_full_range.Get();
 diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
-index b733009..aa477d3 100644
+index b733009..d3eb930 100644
 --- a/src/gpu/xenos/d3d12/render_target_cache.h
 +++ b/src/gpu/xenos/d3d12/render_target_cache.h
 @@ -44,9 +44,11 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
@@ -52012,7 +53005,7 @@ index b733009..aa477d3 100644
  
    bool IsGammaRenderTargetAsUnorm16() const { return gamma_render_target_as_unorm16_; }
  
-@@ -112,6 +146,54 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -112,6 +146,65 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    static DXGI_FORMAT GetDepthSRVDepthDXGIFormat(xenos::DepthRenderTargetFormat format);
    static DXGI_FORMAT GetDepthSRVStencilDXGIFormat(xenos::DepthRenderTargetFormat format);
  
@@ -52064,10 +53057,21 @@ index b733009..aa477d3 100644
 +           rtv_handles_out[2].ptr != 0;
 +  }
 +
++  D3D12_RESOURCE_STATES* GetCurrentColorRenderTargetStatePtr(u32 index) const {
++    if (!are_current_command_list_render_targets_valid_ ||
++        index >= xenos::kMaxColorRenderTargets) {
++      return nullptr;
++    }
++    const RenderTarget* rt = current_command_list_render_targets_[1 + index];
++    return rt ? const_cast<D3D12RenderTarget*>(static_cast<const D3D12RenderTarget*>(rt))
++                    ->GetResourceStatePtr()
++              : nullptr;
++  }
++
   protected:
    u32 GetMaxRenderTargetWidth() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
    u32 GetMaxRenderTargetHeight() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
-@@ -126,6 +208,32 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -126,6 +219,32 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
  
    void RequestPixelShaderInterlockBarrier() override;
  
@@ -52100,7 +53104,7 @@ index b733009..aa477d3 100644
   private:
    /** Ordered by barrier strength. */
    enum class EDRAMBufferModificationStatus : u8 {
-@@ -227,6 +335,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -227,6 +346,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
        return descriptor_load_separate_;
      }
  
@@ -52109,7 +53113,7 @@ index b733009..aa477d3 100644
      D3D12_RESOURCE_STATES SetResourceState(D3D12_RESOURCE_STATES new_state) {
        D3D12_RESOURCE_STATES old_state = resource_state_;
        resource_state_ = new_state;
-@@ -243,6 +353,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -243,6 +364,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
      }
      u32 GetTemporarySortIndex() const { return temporary_sort_index_; }
      void SetTemporarySortIndex(u32 index) { temporary_sort_index_ = index; }
@@ -52118,7 +53122,7 @@ index b733009..aa477d3 100644
  
     private:
      Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
-@@ -256,6 +368,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -256,6 +379,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
      u32 temporary_srv_descriptor_index_ = UINT32_MAX;
      u32 temporary_srv_descriptor_index_stencil_ = UINT32_MAX;
      u32 temporary_sort_index_ = 0;
@@ -52126,7 +53130,7 @@ index b733009..aa477d3 100644
    };
  
    enum TransferCBVRegister : u8 {
-@@ -632,6 +745,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -632,6 +756,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    bool TryResolveCopyDirectly(const draw_state::ResolveRequest& resolve_info,
                                draw_state::ResolveCopyShaderIndex copy_shader,
                                bool draw_resolution_scaled);
@@ -52135,7 +53139,7 @@ index b733009..aa477d3 100644
  
    /**
     * Writes host render target contents within the rectangles from
-@@ -649,6 +764,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -649,6 +775,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
    bool depth_float24_convert_in_pixel_shader_ = false;
  
    bool msaa_2x_supported_ = false;
@@ -52143,7 +53147,7 @@ index b733009..aa477d3 100644
  
    std::shared_ptr<gpu::d3d12::D3D12CPUDescriptorPool> descriptor_pool_color_;
    std::shared_ptr<gpu::d3d12::D3D12CPUDescriptorPool> descriptor_pool_depth_;
-@@ -658,6 +774,9 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -658,6 +785,9 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
  
    const RenderTarget* current_command_list_render_targets_[1 + xenos::kMaxColorRenderTargets];
    bool are_current_command_list_render_targets_valid_ = false;
@@ -52153,7 +53157,7 @@ index b733009..aa477d3 100644
  
    /** Temporary storage for PerformTransfersAndResolveClears and DumpRenderTargets descriptors. */
    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> current_temporary_descriptors_cpu_;
-@@ -709,11 +828,73 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+@@ -709,11 +839,73 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
  
    std::vector<u32> built_shader_;
  
@@ -58054,7 +59058,7 @@ index a40ef98..26e4db3 100644
  
  }  // namespace rex::gpu
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
-index 8604d49..a088e3e 100644
+index 8604d49..4e5f35f 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
 @@ -38,7 +38,9 @@ DXBCShaderTranslator::DXBCShaderTranslator(const XenosSettings& settings,
@@ -58149,17 +59153,32 @@ index 8604d49..a088e3e 100644
        u32 memexport_condition_temp = PushSystemTemp();
        in_position_used_ |= resolution_scaled_axes;
        a_.OpFToU(dxbc::Dest::R(memexport_condition_temp, resolution_scaled_axes),
-@@ -657,6 +688,83 @@ void DXBCShaderTranslator::StartTranslation() {
+@@ -657,6 +688,98 @@ void DXBCShaderTranslator::StartTranslation() {
          system_temps_color_[i] = PushSystemTemp(0b1111);
        }
      }
-+    if (!edram_rov_used_ && bindless_resources_used_ &&
++    if (!edram_rov_used_ && !is_depth_only_pixel_shader_ && bindless_resources_used_ &&
 +        GetCurrentShader().GetConstantRegisterMap().float_count > 0) {
 +      bool uses_tf7 = false;
 +      for (const auto& binding : GetCurrentShader().GetTextureBindings()) {
 +        if (binding.fetch_constant == 7) {
 +          uses_tf7 = true;
 +          break;
++        }
++      }
++      const bool is_shadow_receiver =
++          (GetCurrentShader().GetConstantRegisterMap().float_bitmap[1] &
++           ((1ull << 9) | (1ull << 10))) == ((1ull << 9) | (1ull << 10));
++      if (uses_tf7 && is_shadow_receiver) {
++        // Keep sentinel t33 shadow-mask binding invariant across ALL shadow filter modes
++        // (Native 3x3 / HW 5x5 Tent PCF / NVIDIA PCSS) and register it before any guest
++        // fetches so D3D12Shader's once-latched bindless descriptor indices never shift
++        // post-shadow fetches (such as water planar reflection tf5 and refraction tf6).
++        const u32 mask_tex_idx = FindOrAddTextureBinding(
++            kAcfaShadowMaskFetchConstant, xenos::FetchOpDimension::k2D, false);
++        if (mask_tex_idx != kBindingIndexUnallocated) {
++          acfa_shadow_mask_bindless_idx_ =
++              texture_bindings_[mask_tex_idx].bindless_descriptor_index;
 +        }
 +      }
 +      if (uses_tf7) {
@@ -58233,7 +59252,7 @@ index 8604d49..a088e3e 100644
    }
  
    u8 memexport_em_written = GetCurrentShader().GetMemExportEMWritten();
-@@ -688,6 +796,15 @@ void DXBCShaderTranslator::StartTranslation() {
+@@ -688,6 +811,15 @@ void DXBCShaderTranslator::StartTranslation() {
      StartVertexOrDomainShader();
    } else if (IsPixelShader()) {
      StartPixelShader();
@@ -58249,7 +59268,7 @@ index 8604d49..a088e3e 100644
    }
  
    if (is_depth_only_pixel_shader_) {
-@@ -975,31 +1092,37 @@ void DXBCShaderTranslator::PostTranslation() {
+@@ -975,31 +1107,37 @@ void DXBCShaderTranslator::PostTranslation() {
      return;
    }
    DXBCShader* dxbc_shader = dynamic_cast<DXBCShader*>(&translation.GetShader());
@@ -58312,7 +59331,7 @@ index 8604d49..a088e3e 100644
      }
    }
  }
-@@ -1199,6 +1322,12 @@ void DXBCShaderTranslator::StoreResult(const InstructionResult& result, const dx
+@@ -1199,6 +1337,12 @@ void DXBCShaderTranslator::StoreResult(const InstructionResult& result, const dx
      return;
    }
  
@@ -58325,7 +59344,7 @@ index 8604d49..a088e3e 100644
    u32 src_additional_swizzle = 0;
    u32 constant_mask = 0, constant_1_mask = 0;
    for (u32 i = 0; i < 4; ++i) {
-@@ -1618,6 +1747,17 @@ const DXBCShaderTranslator::SystemConstantRDEF
+@@ -1618,6 +1762,17 @@ const DXBCShaderTranslator::SystemConstantRDEF
          {"xe_edram_blend_constant", ShaderRDEFTypeIndex::kFloat4, sizeof(f32) * 4},
  
          {"xe_texture_integer_scale_bits", ShaderRDEFTypeIndex::kUint4Array8, sizeof(u32) * 32},
@@ -58343,7 +59362,7 @@ index 8604d49..a088e3e 100644
  };
  
  void DXBCShaderTranslator::WriteResourceDefinition() {
-@@ -1878,9 +2018,14 @@ void DXBCShaderTranslator::WriteResourceDefinition() {
+@@ -1878,9 +2033,14 @@ void DXBCShaderTranslator::WriteResourceDefinition() {
  
    name_ptr = (static_cast<u32>(shader_object_.size()) - blob_position_dwords) * sizeof(u32);
    u32 sampler_name_ptr = name_ptr;
@@ -58358,7 +59377,7 @@ index 8604d49..a088e3e 100644
      } else {
        for (u32 i = 0; i < static_cast<u32>(sampler_bindings_.size()); ++i) {
          name_ptr +=
-@@ -1926,15 +2071,27 @@ void DXBCShaderTranslator::WriteResourceDefinition() {
+@@ -1926,15 +2086,27 @@ void DXBCShaderTranslator::WriteResourceDefinition() {
    u32 bindings_position_dwords = static_cast<u32>(shader_object_.size());
  
    if (!sampler_bindings_.empty()) {
@@ -58388,7 +59407,7 @@ index 8604d49..a088e3e 100644
      } else {
        u32 sampler_current_name_ptr = sampler_name_ptr;
        for (size_t i = 0; i < sampler_bindings_.size(); ++i) {
-@@ -2516,10 +2673,12 @@ void DXBCShaderTranslator::WriteOutputSignature() {
+@@ -2516,10 +2688,12 @@ void DXBCShaderTranslator::WriteOutputSignature() {
    } else if (IsPixelShader()) {
      if (!edram_rov_used_) {
        u32 color_targets_written = GetCurrentShader().GetWritesColorTargets();
@@ -58403,7 +59422,7 @@ index 8604d49..a088e3e 100644
          target_position = shader_object_.size();
          shader_object_.resize(shader_object_.size() +
                                color_targets_written_count * kParameterDwords);
-@@ -2537,6 +2696,15 @@ void DXBCShaderTranslator::WriteOutputSignature() {
+@@ -2537,6 +2711,15 @@ void DXBCShaderTranslator::WriteOutputSignature() {
            target.register_index = i;
            target.mask = 0b1111;
          }
@@ -58419,7 +59438,7 @@ index 8604d49..a088e3e 100644
        }
  
        size_t coverage_position = SIZE_MAX;
-@@ -2701,6 +2869,10 @@ void DXBCShaderTranslator::WriteShaderCode() {
+@@ -2701,6 +2884,10 @@ void DXBCShaderTranslator::WriteShaderCode() {
    if (!sampler_bindings_.empty()) {
      if (bindless_resources_used_) {
        ao_.OpDclSampler(dxbc::Src::S(dxbc::Src::kDcl, 0, 0, UINT32_MAX));
@@ -58430,7 +59449,7 @@ index 8604d49..a088e3e 100644
      } else {
        for (u32 i = 0; i < static_cast<u32>(sampler_bindings_.size()); ++i) {
          ao_.OpDclSampler(dxbc::Src::S(dxbc::Src::kDcl, i, i, i));
-@@ -2876,6 +3048,10 @@ void DXBCShaderTranslator::WriteShaderCode() {
+@@ -2876,6 +3063,10 @@ void DXBCShaderTranslator::WriteShaderCode() {
            ao_.OpDclOutput(dxbc::Dest::O(i));
          }
        }
@@ -58441,7 +59460,7 @@ index 8604d49..a088e3e 100644
        if ((color_targets_written & 0b1) && !global_flag_force_early_depth_stencil) {
          ao_.OpDclOutput(dxbc::Dest::OMask());
        }
-@@ -2913,4 +3089,1870 @@ void DXBCShaderTranslator::WriteShaderCode() {
+@@ -2913,4 +3104,1870 @@ void DXBCShaderTranslator::WriteShaderCode() {
        static_cast<u32>(shader_object_.size()) - blob_position_dwords;
  }
  
@@ -60313,7 +61332,7 @@ index 8604d49..a088e3e 100644
 +
  }  // namespace rex::gpu
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
-index 8e2aae4..78a3cc4 100644
+index 8e2aae4..9bc8137 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 @@ -62,17 +62,24 @@ class DXBCShaderTranslator : public ShaderTranslator {
@@ -60339,7 +61358,7 @@ index 8e2aae4..78a3cc4 100644
       * storage.
       */
 -    static constexpr u32 kVersion = 0x20261208;
-+    static constexpr u32 kVersion = 0x2026123E;
++    static constexpr u32 kVersion = 0x2026123F;
  
      // NOLINTNEXTLINE(performance-enum-size): packed key bit field, MSVC packs per type
      enum class DepthStencilMode : u32 {
@@ -60658,7 +61677,7 @@ index 20153f8..0f0f1cb 100644
                dxbc::Src::R(system_temp_result_, vector_result_swizzle),
                instr.GetMemExportStreamConstant() != UINT32_MAX);
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
-index 331a9a8..1d0d553 100644
+index 331a9a8..ae6a70e 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 @@ -761,10 +761,9 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
@@ -61006,7 +62025,7 @@ index 331a9a8..1d0d553 100644
            if (is_stacked) {
              a_.OpLT(dxbc::Dest::R(layer_border_flags_temp, 0b0010),
                      dxbc::Src::R(coord_and_sampler_temp, dxbc::Src::kZZZZ), dxbc::Src::LF(0.0f));
-@@ -1682,7 +1783,546 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1682,7 +1783,533 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
    if (used_result_zero_components) {
      a_.OpMov(dxbc::Dest::R(system_temp_result_, used_result_zero_components), dxbc::Src::LF(0.0f));
    }
@@ -61088,14 +62107,7 @@ index 331a9a8..1d0d553 100644
 +  const u32 pcss_mode = GetDXBCShaderModification().GetAcfaPcssMode();
 +  const u32 pcf_taps = (pcss_mode >= 2u) ? 20u : 12u;
 +
-+  // Wave 3: Register invariant t33 shadow mask binding and fast-path 1-tap OpLd when active.
-+  if (acfa_shadow_mask_bindless_idx_ == UINT32_MAX) {
-+    const u32 mask_tex_idx = FindOrAddTextureBinding(
-+        kAcfaShadowMaskFetchConstant, xenos::FetchOpDimension::k2D, false);
-+    if (mask_tex_idx != kBindingIndexUnallocated) {
-+      acfa_shadow_mask_bindless_idx_ = texture_bindings_[mask_tex_idx].bindless_descriptor_index;
-+    }
-+  }
++  // Wave 3: Fast-path 1-tap OpLd from invariant t33 shadow mask (registered in StartTranslation).
 +  const bool has_shadow_mask_binding = (acfa_shadow_mask_bindless_idx_ != UINT32_MAX);
 +  u32 mask_cond_temp = UINT32_MAX;
 +  if (has_shadow_mask_binding) {
@@ -61382,14 +62394,7 @@ index 331a9a8..1d0d553 100644
 +  acfa_shadow_cmp_sampler_used_ = true;
 +  in_position_used_ |= 0b0011;
 +
-+  // Wave 3: Register invariant t33 shadow mask binding and fast-path 1-tap OpLd when active.
-+  if (acfa_shadow_mask_bindless_idx_ == UINT32_MAX) {
-+    const u32 mask_tex_idx = FindOrAddTextureBinding(
-+        kAcfaShadowMaskFetchConstant, xenos::FetchOpDimension::k2D, false);
-+    if (mask_tex_idx != kBindingIndexUnallocated) {
-+      acfa_shadow_mask_bindless_idx_ = texture_bindings_[mask_tex_idx].bindless_descriptor_index;
-+    }
-+  }
++  // Wave 3: Fast-path 1-tap OpLd from invariant t33 shadow mask (registered in StartTranslation).
 +  const bool has_shadow_mask_binding = (acfa_shadow_mask_bindless_idx_ != UINT32_MAX);
 +  u32 mask_cond_temp = UINT32_MAX;
 +  if (has_shadow_mask_binding) {
@@ -61437,7 +62442,6 @@ index 331a9a8..1d0d553 100644
 +  u32 p5 = PushSystemTemp(0);
 +
 +  a_.OpMov(dxbc::Dest::R(p0, 0b0011), z_recv_scalar);
-+  a_.OpMov(dxbc::Dest::R(p0, 0b0010), dxbc::Src::LF(0.0f));
 +  a_.OpMul(dxbc::Dest::R(p0, 0b0100), inv_atlas_size, tent_scale);
 +  a_.OpMov(dxbc::Dest::R(acfa_pcss_temp_, 0b0100), dxbc::Src::LF(0.0f));
 +
@@ -61504,6 +62508,8 @@ index 331a9a8..1d0d553 100644
 +  a_.OpLT(dxbc::Dest::R(p3, 0b0010), dxbc::Src::R(p0, dxbc::Src::kXXXX), dxbc::Src::LF(1.0f));
 +  a_.OpAnd(dxbc::Dest::R(p3, 0b0001), dxbc::Src::R(p3, dxbc::Src::kXXXX),
 +           dxbc::Src::R(p3, dxbc::Src::kYYYY));
++  // Reset occ_sum in p0.y AFTER OpDerivRTYCoarse(p4.y, p0) so dz_dy uses real z_recv.
++  a_.OpMov(dxbc::Dest::R(p0, 0b0010), dxbc::Src::LF(0.0f));
 +  a_.OpIf(true, dxbc::Src::R(p3, dxbc::Src::kXXXX));
 +  {
 +    // Compensate hardware 2x2 bilinear OpSampleCLZ footprint (+/-0.5 host texels) along receiver plane.

@@ -42,7 +42,7 @@ struct MapShadowState {
   // alongside MapPieces (part_type == 0).
   std::atomic<uint32_t> enable_object_shadows{1u};
 
-  // Optional: when a retail *_s.smd already exists in slot 3 but has < 25% of the
+  // Optional: when a retail *_s.smd already exists in slot 3 but has < 85% of the
   // FLVER0's opaque triangles (e.g. heavily stripped Xbox 360 hallway shadows like m060),
   // replace it with the full synthesized SMD4 on load.
   std::atomic<uint32_t> replace_sparse_retail_smd{0u};

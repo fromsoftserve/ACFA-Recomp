@@ -363,7 +363,7 @@ bool SynthesizeSmd4FromFlver0(const uint8_t* flv, size_t max_bytes,
   WriteBE32(dst + 0x10u, out_mat_cnt);
   WriteBE32(dst + 0x14u, out_bone_cnt);
   WriteBE32(dst + 0x18u, out_mesh_cnt);
-  WriteBE32(dst + 0x1Cu, 1u);
+  WriteBE32(dst + 0x1Cu, out_mesh_cnt);  // vb_count (1 VB per fmt=0 mesh; never hardcode 1u)
   // Copy FLVER0 header bbox_min (+0x28..+0x33) & bbox_max (+0x34..+0x3F) verbatim
   std::memcpy(dst + 0x20u, flv + 0x28u, 24u);
   WriteBE32(dst + 0x38u, total_real_tris);
