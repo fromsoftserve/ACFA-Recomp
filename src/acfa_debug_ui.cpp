@@ -3278,8 +3278,21 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             disable_mb = disable_zb = disable_sb = disable_all_mb;
           }
           ImGui::Indent();
+          const bool display_upscaling_mb =
+              bridge->rubicon_sr_upscale_active.load(std::memory_order_relaxed) != 0u;
           if (ImGui::Checkbox("Camera Motion Blur (CameraBlur)", &disable_mb)) {
             bridge->disable_motion_blur.store(disable_mb ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (display_upscaling_mb && !disable_mb) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f),
+                               "(Auto-disabled by Display Upscaling)");
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "CameraBlur runs before post-tonemap Display Upscaling (XeSS / FSR / DLSS / "
+                  "RUBICON-SR), which causes recursive temporal smear. It is automatically "
+                  "suppressed in upscaled modes (still available in Native AA / Off).");
+            }
           }
           if (ImGui::Checkbox("Boost Radial Blur (ZoomBlur)", &disable_zb)) {
             bridge->disable_zoom_blur.store(disable_zb ? 1u : 0u, std::memory_order_relaxed);
