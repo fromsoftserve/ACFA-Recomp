@@ -25,6 +25,7 @@ compile_commands.json
 # User graphics tuning
 config/acfa_f6_settings.ini
 config/pins/
+config/crashes/
 
 # Optional local neural normal models (e.g. DeepBump ONNX)
 config/models/
